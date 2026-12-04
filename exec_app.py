@@ -1,6 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
 """
-MODULE 5: exec_app.py — FastAPI Web Server, Earthy Olive/Saddle UI, Filtered Spotlight Cards & GPAC Weekly Dashboard
+MODULE 5: exec_app.py — FastAPI Web Server, Sporty Mobile-First UI, VPS Data Merger & GPAC Weekly Dashboard
 Bound strictly to Port 8002 | Text-Only Lean Architecture (<50 MB RAM) | PRG Double-Entry Prevention | Strict Token Gate
 """
 import os
@@ -12,13 +12,14 @@ import json
 import html
 import hmac
 import hashlib
+import tempfile
 import urllib.parse
 import subprocess
 from datetime import date
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, Request, Form, HTTPException, status
+from fastapi import FastAPI, Request, Form, File, UploadFile, HTTPException, status
 from fastapi.responses import HTMLResponse, Response, JSONResponse, RedirectResponse
 
 from config import (
@@ -44,13 +45,16 @@ from agent_engine import (
     push_to_google_calendar, _sync_appointment_to_gcal, _sync_item_to_gcal,
     save_note_or_idea
 )
+from vps_data_migrator import import_legacy_vps_db, preload_dec4_tasks
 
 # HARD-LOCKED ACCESS CONTROL: Ignores stale environment variables and invalidates old cookies
 ACCESS_TOKEN = "2321-thambi-0311"
 COOKIE_NAME = "exec_auth_token_v3"
 
-app = FastAPI(title="800Retail Multi-Agent Executive Console v3.4", docs_url=None, redoc_url=None)
+app = FastAPI(title="800Retail Multi-Agent Executive Console v3.5", docs_url=None, redoc_url=None)
 init_db()
+if os.getenv("EXEC_SKIP_PRELOAD", "").strip() != "1":
+    preload_dec4_tasks(force=False)
 
 # Store the latest banner message in memory for Post/Redirect/Get (PRG) so browser refresh never double-posts
 _LAST_BANNER_MSG: str = ""
@@ -71,20 +75,23 @@ def set_flash_banner(msg: str) -> None:
 
 
 LOGIN_HTML = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>800Retail Executive Console — Login</title>
 <style>
-body { background:#2F3829; color:#F2EFE9; font-family:system-ui,-apple-system,sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; padding:1rem; }
-.login-card { background:#414A37; border:1px solid #606849; padding:2rem; border-radius:10px; width:100%; max-width:360px; box-shadow:0 8px 24px rgba(0,0,0,0.35); }
-h2 { margin:0 0 1rem 0; font-size:1.2rem; color:#C2C5B2; }
-input { width:100%; box-sizing:border-box; padding:.7rem; margin-bottom:1rem; border-radius:6px; border:1px solid #606849; background:#232A1E; color:#F2EFE9; }
-button { width:100%; padding:.7rem; background:#794A24; color:#F2EFE9; border:1px solid #936338; border-radius:6px; font-weight:700; cursor:pointer; }
-button:hover { background:#936338; }
+body { background:radial-gradient(circle at top right,#162442 0%,#0B1220 60%); color:#F8FAFC; font-family:'Segoe UI',system-ui,-apple-system,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:1rem; box-sizing:border-box; }
+.login-card { background:#162238; border:1px solid #263552; border-top:4px solid #00E5A0; padding:1.75rem; border-radius:16px; width:100%; max-width:380px; box-shadow:0 18px 40px rgba(0,0,0,0.45); }
+.brand-tag { display:inline-block; font-size:.7rem; font-weight:800; letter-spacing:.12em; text-transform:uppercase; color:#0B1220; background:#00E5A0; padding:.22rem .55rem; border-radius:999px; margin-bottom:.75rem; }
+h2 { margin:0 0 1rem 0; font-size:1.3rem; font-weight:800; color:#F8FAFC; letter-spacing:-.01em; }
+input { width:100%; box-sizing:border-box; padding:.85rem .95rem; margin-bottom:1rem; border-radius:10px; border:1px solid #263552; background:#0B1220; color:#F8FAFC; font-size:16px; min-height:48px; }
+input:focus { outline:none; border-color:#00E5A0; box-shadow:0 0 0 3px rgba(0,229,160,0.18); }
+button { width:100%; padding:.85rem; background:linear-gradient(135deg,#00E5A0,#00B884); color:#06121A; border:none; border-radius:10px; font-weight:800; font-size:1rem; min-height:48px; cursor:pointer; letter-spacing:.02em; }
+button:hover { filter:brightness(1.06); }
 </style></head><body>
 <form class="login-card" method="POST" action="/login">
-  <h2>🔒 800Retail Executive Console v3.4</h2>
+  <div class="brand-tag">800RETAIL // EXEC</div>
+  <h2>🔒 Executive Console</h2>
   <input type="password" name="token" placeholder="Enter Secret Access Token..." required autofocus>
-  <button type="submit">Unlock Console</button>
+  <button type="submit">Unlock Console →</button>
 </form></body></html>"""
 
 
@@ -408,6 +415,46 @@ def handle_purge_ghosts(request: Request, tab: str = Form("entry"), token: str =
     require_auth(request, form_token=token)
     msg = purge_ghost_stakeholders()
     return redirect_to_tab(tab, msg)
+
+
+@app.post("/api/admin/import-legacy-db")
+async def handle_import_legacy_db(
+    request: Request,
+    source_db_path: str = Form(""),
+    legacy_db_file: Optional[UploadFile] = File(None),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    tmp_path = ""
+    try:
+        if legacy_db_file is not None and legacy_db_file.filename:
+            raw_bytes = await legacy_db_file.read()
+            if not raw_bytes:
+                return redirect_to_tab("entry", "⚠️ Uploaded legacy .db file was empty.")
+            fd, tmp_path = tempfile.mkstemp(prefix="ea_legacy_", suffix=".db")
+            with os.fdopen(fd, "wb") as tf:
+                tf.write(raw_bytes)
+            res = import_legacy_vps_db(tmp_path)
+        elif source_db_path.strip():
+            res = import_legacy_vps_db(source_db_path.strip())
+        else:
+            return redirect_to_tab("entry", "⚠️ Provide a VPS .db file path or upload an old executive_assistant.db backup.")
+        prefix = "✅ [VPS Data Merge] " if res.get("ok") else "⚠️ [VPS Data Merge] "
+        bak_note = f"\nBackup saved: {os.path.basename(res['backup_path'])}" if res.get("backup_path") else ""
+        return redirect_to_tab("entry", f"{prefix}{res.get('message', '')}{bak_note}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+@app.post("/api/admin/preload-dec4")
+def handle_preload_dec4(request: Request, token: str = Form("")):
+    require_auth(request, form_token=token)
+    res = preload_dec4_tasks(force=True)
+    return redirect_to_tab("retrieval", f"📥 [Dec 4 Task Preloader] {res.get('message', '')}")
 
 
 @app.post("/api/gpac-manual-log")
@@ -973,19 +1020,19 @@ def render_dashboard(
                 except Exception:
                     steps = []
                 steps_li = "".join([
-                    f"<div style='padding:.35rem .55rem;border-left:3px solid #A88B67;background:#232A1E;margin-bottom:.3rem;font-size:.79rem;'>"
-                    f"<b style='color:#D4B483;'>{html.escape(s.get('stage','Step'))}:</b> {html.escape(s.get('detail',''))}</div>"
+                    f"<div style='padding:.35rem .55rem;border-left:3px solid #FF5E1A;background:#111A2E;margin-bottom:.3rem;font-size:.79rem;'>"
+                    f"<b style='color:#00E5A0;'>{html.escape(s.get('stage','Step'))}:</b> {html.escape(s.get('detail',''))}</div>"
                     for s in steps
                 ])
                 open_attr = "open" if idx == 0 else ""
                 label_tag = "Latest Entry Feedback" if idx == 0 else "Previous Entry"
                 trace_cards_list.append(
-                    f"<details style='margin-bottom:.45rem;border:1px solid #606849;border-radius:6px;padding:.5rem .7rem;background:#2F3829;' {open_attr}>"
-                    f"<summary style='cursor:pointer;font-weight:700;color:#F2EFE9;font-size:.82rem;'>"
+                    f"<details style='margin-bottom:.45rem;border:1px solid #263552;border-radius:6px;padding:.5rem .7rem;background:#0B1220;' {open_attr}>"
+                    f"<summary style='cursor:pointer;font-weight:700;color:#F8FAFC;font-size:.82rem;'>"
                     f"🔬 {label_tag} (#{tr['id']} at {tr['created_at'][11:19]})</summary>"
                     f"<div style='margin-top:.45rem;'>{steps_li}</div></details>"
                 )
-            trace_box_html = "".join(trace_cards_list) or "<p style='color:#9BA482;font-size:.82rem;margin:0;'>Submit an entry above to see the instant Glass-Box Execution Trace.</p>"
+            trace_box_html = "".join(trace_cards_list) or "<p style='color:#94A3B8;font-size:.82rem;margin:0;'>Submit an entry above to see the instant Glass-Box Execution Trace.</p>"
 
             recent_hist = conn.execute("SELECT code, field_changed, old_value, new_value, changed_at FROM engagement_history ORDER BY id DESC LIMIT 5").fetchall()
             hist_rows = "".join([
@@ -996,9 +1043,9 @@ def render_dashboard(
             body_html = f"""
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem;">
-                <h3 style="margin:0;color:#D4B483;">🧭 AdminOrchestrator + 4 Specialist Sub-Agents (Text-Only Fast Engine)</h3>
+                <h3 style="margin:0;color:#00E5A0;">🧭 AdminOrchestrator + 4 Specialist Sub-Agents (Text-Only Fast Engine)</h3>
                 <details style="font-size:.78rem;">
-                  <summary style="cursor:pointer;color:#C2C5B2;font-weight:600;">{key_badge} (Configure Key)</summary>
+                  <summary style="cursor:pointer;color:#CBD5E1;font-weight:600;">{key_badge} (Configure Key)</summary>
                   <form method="POST" action="/api/save-api-key" style="display:flex;gap:.4rem;margin-top:.4rem;">
                     <input type="hidden" name="token" value="{tok}">
                     <input type="password" name="gemini_key" placeholder="Paste AIzaSy... Gemini API Key" style="min-width:240px;">
@@ -1037,12 +1084,30 @@ def render_dashboard(
               </div>
             </div>
             <div class="card">
-              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">🔬 Glass-Box Feedback (Latest Entry Only)</h4>
+              <h4 style="margin:0 0 .5rem 0;color:#00E5A0;">🔬 Glass-Box Feedback (Latest Entry Only)</h4>
               {trace_box_html}
             </div>
             <div class="card">
               <details>
-                <summary style="cursor:pointer;font-weight:700;color:#C2C5B2;">👤 Manual Stakeholder Registration (Closed-Roster Admin)</summary>
+                <summary style="cursor:pointer;font-weight:700;color:#00E5A0;">🗄️ VPS Legacy Data Migration & Dec 4 Preload (Safe Additive Merge)</summary>
+                <p style="margin:.5rem 0;font-size:.82rem;color:#94A3B8;">
+                  Merge an existing VPS <code>executive_assistant.db</code> (preserves all old projects, tasks, appointments &amp; GPAC logs with automatic <code>.bak</code> backup), or verify the 31 Dec 4 preloaded tasks.
+                </p>
+                <form method="POST" action="/api/admin/import-legacy-db" enctype="multipart/form-data" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:.5rem;margin-bottom:.65rem;">
+                  <input type="hidden" name="token" value="{tok}">
+                  <input type="text" name="source_db_path" placeholder="Server path e.g. /opt/old_app/executive_assistant.db">
+                  <input type="file" name="legacy_db_file" accept=".db,.sqlite,.sqlite3">
+                  <button type="submit" class="btn-exec">⬆️ Merge Legacy VPS DB</button>
+                </form>
+                <form method="POST" action="/api/admin/preload-dec4" style="margin:0;">
+                  <input type="hidden" name="token" value="{tok}">
+                  <button type="submit" class="btn-secondary">📥 Load / Verify 31 Dec 4 Preloaded Tasks</button>
+                </form>
+              </details>
+            </div>
+            <div class="card">
+              <details>
+                <summary style="cursor:pointer;font-weight:700;color:#CBD5E1;">👤 Manual Stakeholder Registration (Closed-Roster Admin)</summary>
                 <form method="POST" action="/api/add-stakeholder" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.5rem;margin-top:.65rem;">
                   <input type="hidden" name="token" value="{tok}">
                   <input type="text" name="name" placeholder="Colleague / Client Name" required>
@@ -1054,9 +1119,9 @@ def render_dashboard(
               </details>
             </div>
             <div class="card">
-              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">🏗️ Latest ProjectStatusAgent Stage, Domain & Value Audit Trail</h4>
-              <table class="resp-table"><thead><tr><th>Project</th><th>Field Modified</th><th>Transition</th><th>Timestamp</th></tr></thead>
-              <tbody>{hist_rows}</tbody></table>
+              <h4 style="margin:0 0 .5rem 0;color:#00E5A0;">🏗️ Latest ProjectStatusAgent Stage, Domain & Value Audit Trail</h4>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>Project</th><th>Field Modified</th><th>Transition</th><th>Timestamp</th></tr></thead>
+              <tbody>{hist_rows}</tbody></table></div>
             </div>"""
 
         # =====================================================================
@@ -1091,9 +1156,9 @@ def render_dashboard(
             reminders_block_html = ""
             if show_reminders:
                 cards_ui = "".join([
-                    f"""<div style="background:#232A1E;border:1px solid #606849;border-radius:8px;padding:.8rem;">
+                    f"""<div style="background:#111A2E;border:1px solid #263552;border-radius:8px;padding:.8rem;">
                       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.35rem;margin-bottom:.4rem;">
-                        <strong>@{html.escape(rc['stakeholder'])} <small style="color:#D4B483;">[{rc['layer']}] ({rc['count']})</small></strong>
+                        <strong>@{html.escape(rc['stakeholder'])} <small style="color:#00E5A0;">[{rc['layer']}] ({rc['count']})</small></strong>
                         <div style="display:flex;gap:.3rem;">
                           <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('wa-rem-{idx}').innerText);this.innerText='✅ Copied!';">📋 Copy</button>
                           <a href="{rc['wa_link']}" target="_blank" class="pill active">💬 WhatsApp</a>
@@ -1176,42 +1241,42 @@ def render_dashboard(
                     p_moms = get_meeting_minutes(engagement_id=p_match["id"], limit=6)
                     p_atts = list_drive_attachments(engagement_id=p_match["id"], limit=8)
                     p_moms_li = "".join([
-                        f"<div style='font-size:.79rem;padding:.28rem 0;border-bottom:1px solid #353E2C;'>"
+                        f"<div style='font-size:.79rem;padding:.28rem 0;border-bottom:1px solid #1E2D4A;'>"
                         f"<b>MOM-#{m['id']}</b> <span class='badge'>{html.escape(m.get('gpac_activity_id') or 'No ACT')}</span> "
                         f"({html.escape(m.get('meeting_date') or '')}): {html.escape((m.get('summary_md') or '')[:140])}"
-                        f"{(' — <a href=\"' + html.escape(m['drive_doc_url']) + '\" target=\"_blank\" style=\"color:#D4B483;\">📄 Doc</a>') if m.get('drive_doc_url') else ''}"
+                        f"{(' — <a href=\"' + html.escape(m['drive_doc_url']) + '\" target=\"_blank\" style=\"color:#00E5A0;\">📄 Doc</a>') if m.get('drive_doc_url') else ''}"
                         f"</div>"
                         for m in p_moms
-                    ]) or "<div style='font-size:.78rem;color:#9BA482;'>No linked MOMs yet.</div>"
+                    ]) or "<div style='font-size:.78rem;color:#94A3B8;'>No linked MOMs yet.</div>"
                     p_atts_li = "".join([
-                        f"<div style='font-size:.79rem;padding:.28rem 0;border-bottom:1px solid #353E2C;'>"
+                        f"<div style='font-size:.79rem;padding:.28rem 0;border-bottom:1px solid #1E2D4A;'>"
                         f"<span class='badge'>{html.escape(a.get('category') or 'General')}</span> "
-                        f"<a href='{html.escape(a['drive_url'])}' target='_blank' rel='noopener' style='color:#D4B483;font-weight:600;'>📎 {html.escape(a['file_name'])}</a>"
-                        f"{(' <small style=\"color:#9BA482;\">[' + html.escape(a['gpac_activity_id']) + ']</small>') if a.get('gpac_activity_id') else ''}"
+                        f"<a href='{html.escape(a['drive_url'])}' target='_blank' rel='noopener' style='color:#00E5A0;font-weight:600;'>📎 {html.escape(a['file_name'])}</a>"
+                        f"{(' <small style=\"color:#94A3B8;\">[' + html.escape(a['gpac_activity_id']) + ']</small>') if a.get('gpac_activity_id') else ''}"
                         f"</div>"
                         for a in p_atts
-                    ]) or "<div style='font-size:.78rem;color:#9BA482;'>No Drive links attached yet.</div>"
+                    ]) or "<div style='font-size:.78rem;color:#94A3B8;'>No Drive links attached yet.</div>"
                     drv_cat_opts_360 = "".join([f"<option value='{html.escape(c)}'>{html.escape(c)}</option>" for c in DRIVE_ATTACHMENT_CATEGORIES])
 
                     proj_context_strip = f"""
-                    <div style="margin-top:.65rem;padding:.75rem .9rem;background:#232A1E;border:1px solid #936338;border-radius:8px;">
+                    <div style="margin-top:.65rem;padding:.75rem .9rem;background:#111A2E;border:1px solid #38BDF8;border-radius:8px;">
                       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
                         <div>
-                          <strong style="color:#D4B483;font-size:.95rem;">🏗️ {p_code_esc} — {html.escape(p_match['client_name'])} ({html.escape(p_match['title'])})</strong><br>
-                          <small style="color:#C2C5B2;">Domain: <b>{p_match['domain']}</b> | Stage: <b>{p_match['sales_stage']}</b> [GPAC: {p_match['gpac_stage']}] | Phase: <b>{p_match['project_phase'] or 'Pipeline'}</b></small>
+                          <strong style="color:#00E5A0;font-size:.95rem;">🏗️ {p_code_esc} — {html.escape(p_match['client_name'])} ({html.escape(p_match['title'])})</strong><br>
+                          <small style="color:#CBD5E1;">Domain: <b>{p_match['domain']}</b> | Stage: <b>{p_match['sales_stage']}</b> [GPAC: {p_match['gpac_stage']}] | Phase: <b>{p_match['project_phase'] or 'Pipeline'}</b></small>
                         </div>
                         <div style="text-align:right;">
-                          <span style="font-size:1.05rem;font-weight:800;color:#F2EFE9;">AED {float(p_match['quoted_price'] or 0):,.0f}</span><br>
-                          <small style="color:#9BA482;">Tech: {p_match['tech_drawing_status']} | Sample: {p_match['sample_status']}</small>
+                          <span style="font-size:1.05rem;font-weight:800;color:#F8FAFC;">AED {float(p_match['quoted_price'] or 0):,.0f}</span><br>
+                          <small style="color:#94A3B8;">Tech: {p_match['tech_drawing_status']} | Sample: {p_match['sample_status']}</small>
                           <div style="margin-top:.3rem;">{p_folder_btn}</div>
                         </div>
                       </div>
-                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.75rem;margin-top:.65rem;padding-top:.6rem;border-top:1px solid #414A37;">
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.75rem;margin-top:.65rem;padding-top:.6rem;border-top:1px solid #162238;">
                         <div>
-                          <strong style="color:#C2C5B2;font-size:.82rem;">📝 Project MOMs ({len(p_moms)})</strong>
+                          <strong style="color:#CBD5E1;font-size:.82rem;">📝 Project MOMs ({len(p_moms)})</strong>
                           {p_moms_li}
                           <details style="margin-top:.35rem;">
-                            <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">+ Log MOM Linked to GPAC</summary>
+                            <summary style="cursor:pointer;color:#00E5A0;font-size:.76rem;font-weight:600;">+ Log MOM Linked to GPAC</summary>
                             <form method="POST" action="/api/mom-create" style="display:flex;flex-direction:column;gap:.3rem;margin-top:.35rem;">
                               <input type="hidden" name="token" value="{tok}">
                               <input type="hidden" name="engagement_code" value="{p_code_esc}">
@@ -1227,10 +1292,10 @@ def render_dashboard(
                           </details>
                         </div>
                         <div>
-                          <strong style="color:#C2C5B2;font-size:.82rem;">📎 Drive Links ({len(p_atts)} — Metadata Only)</strong>
+                          <strong style="color:#CBD5E1;font-size:.82rem;">📎 Drive Links ({len(p_atts)} — Metadata Only)</strong>
                           {p_atts_li}
                           <details style="margin-top:.35rem;">
-                            <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">+ Attach Google Drive Link</summary>
+                            <summary style="cursor:pointer;color:#00E5A0;font-size:.76rem;font-weight:600;">+ Attach Google Drive Link</summary>
                             <form method="POST" action="/api/drive-attach" style="display:flex;flex-direction:column;gap:.3rem;margin-top:.35rem;">
                               <input type="hidden" name="token" value="{tok}">
                               <input type="hidden" name="engagement_code" value="{p_code_esc}">
@@ -1250,28 +1315,34 @@ def render_dashboard(
             for it in ret_items:
                 is_done = it["status"] == "Completed"
                 due_val = it["due_date"] or ""
+                c_upper = (it["content"] or "").upper()
+                is_urgent_flag = ("URGENT" in c_upper or "NOON DEADLINE" in c_upper)
                 if is_done:
-                    border_col = "#606849"
-                    urg_badge = "<span class='badge' style='background:#414A37;color:#9BA482;'>✅ Completed</span>"
-                    card_opacity = "opacity:0.68;"
+                    border_col = "#263552"
+                    urg_badge = "<span class='badge' style='background:#1E293B;color:#94A3B8;'>✅ Completed</span>"
+                    card_opacity = "opacity:0.65;"
+                elif is_urgent_flag:
+                    border_col = "#FF5E1A"
+                    urg_badge = f"<span class='badge' style='background:#FF5E1A;color:#0B1220;font-weight:800;'>🔥 URGENT ({due_val or 'Today'})</span>"
+                    card_opacity = ""
                 elif due_val and due_val < today_str:
-                    border_col = "#936338"
-                    urg_badge = f"<span class='badge' style='background:#794A24;color:#F2EFE9;'>🔥 Overdue ({due_val})</span>"
+                    border_col = "#EF4444"
+                    urg_badge = f"<span class='badge' style='background:#EF4444;color:#F8FAFC;font-weight:700;'>🔥 Overdue ({due_val})</span>"
                     card_opacity = ""
                 elif due_val == today_str:
-                    border_col = "#A88B67"
-                    urg_badge = f"<span class='badge' style='background:#936338;color:#F2EFE9;'>⚡ Due Today ({due_val})</span>"
+                    border_col = "#00E5A0"
+                    urg_badge = f"<span class='badge' style='background:#00E5A0;color:#0B1220;font-weight:800;'>⚡ Today ({due_val})</span>"
                     card_opacity = ""
                 elif due_val:
-                    border_col = "#606849"
+                    border_col = "#38BDF8"
                     urg_badge = f"<span class='badge'>🗓️ Due: {due_val}</span>"
                     card_opacity = ""
                 else:
-                    border_col = "#606849"
+                    border_col = "#263552"
                     urg_badge = "<span class='badge'>Open</span>"
                     card_opacity = ""
 
-                strike = "text-decoration:line-through;color:#9BA482;" if is_done else "color:#F2EFE9;"
+                strike = "text-decoration:line-through;color:#94A3B8;" if is_done else "color:#F8FAFC;"
                 safe_c = html.escape(it["content"] or "")
                 btn_lbl = "↺ Reopen" if is_done else "✓ Complete"
                 proj_pill = (
@@ -1304,9 +1375,9 @@ def render_dashboard(
                     </div>
                   </div>
                   <div id="item-text-{it['id']}" style="font-size:.93rem;line-height:1.45;margin-bottom:.45rem;{strike}">{safe_c}</div>
-                  <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #414A37;padding-top:.35rem;gap:.4rem;flex-wrap:wrap;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #162238;padding-top:.35rem;gap:.4rem;flex-wrap:wrap;">
                     <details>
-                      <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">✏️ Edit Task / Reassign</summary>
+                      <summary style="cursor:pointer;color:#00E5A0;font-size:.76rem;font-weight:600;">✏️ Edit Task / Reassign</summary>
                       <form method="POST" action="/api/item-edit" style="display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.35rem;">
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="item_id" value="{it['id']}">
@@ -1327,19 +1398,19 @@ def render_dashboard(
                         <input type="hidden" name="stakeholder_q" value="{html.escape(stakeholder_q)}">
                         <input type="hidden" name="project_q" value="{html.escape(project_q)}">
                         <input type="hidden" name="layer_q" value="{html.escape(layer_q)}">
-                        <button type="submit" class="btn-sm" style="background:#583111;padding:.2rem .5rem;font-size:.72rem;">✕ Delete</button>
+                        <button type="submit" class="btn-sm" style="background:#991B1B;padding:.2rem .5rem;font-size:.72rem;">✕ Delete</button>
                       </form>
                     </div>
                   </div>
                 </div>""")
 
-            cards_grid_html = "".join(task_cards_list) or "<div class='card'><p style='margin:0;color:#C2C5B2;'>No matching tasks found for this filter.</p></div>"
+            cards_grid_html = "".join(task_cards_list) or "<div class='card'><p style='margin:0;color:#CBD5E1;'>No matching tasks found for this filter.</p></div>"
 
             body_html = f"""
             <datalist id="stk-datalist">{stk_datalist_opts}</datalist>
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.65rem;">
-                <h3 style="margin:0;color:#D4B483;">🔍 Searchable Stakeholder & Project Dossier</h3>
+                <h3 style="margin:0;color:#00E5A0;">🔍 Searchable Stakeholder & Project Dossier</h3>
                 <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
                   <a href="/api/export-agenda?token={tok}" class="btn-gpac">⬇ Export Agenda (.TXT)</a>
                   <a href="/?tab=retrieval&show_reminders=1&token={tok}" class="btn-agenda">📲 All Morning WhatsApp Cards</a>
@@ -1355,25 +1426,26 @@ def render_dashboard(
                 <input type="text" name="free_q" value="{html.escape(free_q)}" placeholder="🔎 Keyword Search...">
                 <button type="submit" class="btn-exec">🔍 Apply Filter</button>
               </form>
-              <div style="margin-top:.6rem;display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;">
-                <small style="color:#9BA482;font-weight:600;">Active Queue:</small>
+              <div class="chip-strip">
+                <a href="/?tab=retrieval&token={tok}" class="pill {'active' if not (stakeholder_q or project_q or layer_q or free_q) else ''}">All ({counts['tasks']})</a>
+                <a href="/?tab=retrieval&free_q=DUE_TODAY&token={tok}" class="pill {'active' if free_q.upper()=='DUE_TODAY' else ''}" style="border-color:#FF5E1A;">🔥 Due Today / Urgent</a>
                 {quick_chips_html}
               </div>
             </div>
             {reminders_block_html}
-            <div class="card" style="border-color:#936338;">
+            <div class="card" style="border-color:#38BDF8;">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.6rem;">
                 <div>
-                  <h4 style="margin:0;color:#D4B483;">🎯 {html.escape(filter_label)}</h4>
-                  <small style="color:#C2C5B2;">Showing <b>{len(pending_items)} Pending</b> ({overdue_cnt} Overdue, {due_today_cnt} Due Today) & <b>{done_cnt} Completed</b> ({pct_done}% Completion Rate)</small>
+                  <h4 style="margin:0;color:#00E5A0;">🎯 {html.escape(filter_label)}</h4>
+                  <small style="color:#CBD5E1;">Showing <b>{len(pending_items)} Pending</b> ({overdue_cnt} Overdue, {due_today_cnt} Due Today) & <b>{done_cnt} Completed</b> ({pct_done}% Completion Rate)</small>
                 </div>
                 <div style="display:flex;gap:.4rem;align-items:center;">
                   <textarea id="filtered-wa-box" style="display:none;">{html.escape(wa_filter_text)}</textarea>
                   <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('filtered-wa-box').value);this.innerText='✅ Copied Filtered List!';">📋 Copy Filtered WhatsApp List</button>
                 </div>
               </div>
-              <div style="width:100%;height:7px;background:#232A1E;border-radius:99px;margin-top:.55rem;overflow:hidden;">
-                <div style="width:{pct_done}%;height:100%;background:#936338;"></div>
+              <div style="width:100%;height:7px;background:#111A2E;border-radius:99px;margin-top:.55rem;overflow:hidden;">
+                <div style="width:{pct_done}%;height:100%;background:#38BDF8;"></div>
               </div>
               {proj_context_strip}
             </div>
@@ -1395,14 +1467,14 @@ def render_dashboard(
                     f'<form method="POST" action="/api/pipeline-mobilize" style="margin:0;">'
                     f'<input type="hidden" name="token" value="{tok}">'
                     f'<input type="hidden" name="code" value="{code_esc}">'
-                    f'<button type="submit" class="btn-sm" style="background:#606849;" title="Promote to Active Projects (Tab 4)">🚀 Mobilize</button></form>'
+                    f'<button type="submit" class="btn-sm" style="background:#263552;" title="Promote to Active Projects (Tab 4)">🚀 Mobilize</button></form>'
                 )
                 del_btn = (
                     f'<form method="POST" action="/api/opportunity-delete" style="margin:0;" onsubmit="return confirm(\'Delete opportunity {code_esc}?\');">'
                     f'<input type="hidden" name="token" value="{tok}">'
                     f'<input type="hidden" name="code" value="{code_esc}">'
                     f'<input type="hidden" name="return_tab" value="sales">'
-                    f'<button type="submit" class="btn-sm" style="background:#583111;" title="Delete mistaken entry">🗑️</button></form>'
+                    f'<button type="submit" class="btn-sm" style="background:#991B1B;" title="Delete mistaken entry">🗑️</button></form>'
                 )
 
                 rows_list.append(f"""<tr>
@@ -1428,7 +1500,7 @@ def render_dashboard(
             body_html = f"""
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem;">
-                <h3 style="margin:0;color:#D4B483;">➕ Add Opportunity to Sales Pipeline (Double-Entry Guard Active)</h3>
+                <h3 style="margin:0;color:#00E5A0;">➕ Add Opportunity to Sales Pipeline (Double-Entry Guard Active)</h3>
                 <form method="POST" action="/api/opportunity-deduplicate" style="margin:0;">
                   <input type="hidden" name="token" value="{tok}"><input type="hidden" name="return_tab" value="sales">
                   <button type="submit" class="btn-secondary">🔄 Merge & Remove Duplicate Entries</button>
@@ -1445,10 +1517,10 @@ def render_dashboard(
             </div>
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem;">
-                <h4 style="margin:0;color:#D4B483;">📊 Active Sales Pipeline ({len(leads)} Opportunities)</h4>
-                <small style="color:#C2C5B2;">💡 Deals stay in Pipeline until 'Converted to Project' or clicking 🚀 Mobilize.</small>
+                <h4 style="margin:0;color:#00E5A0;">📊 Active Sales Pipeline ({len(leads)} Opportunities)</h4>
+                <small style="color:#CBD5E1;">💡 Deals stay in Pipeline until 'Converted to Project' or clicking 🚀 Mobilize.</small>
               </div>
-              <table class="resp-table"><thead><tr><th>Code</th><th>Client & Project</th><th>Pipeline Stage</th><th>Quoted Value (AED)</th><th>Actions</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">No opportunities in pipeline.</td></tr>'}</tbody></table>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>Code</th><th>Client & Project</th><th>Pipeline Stage</th><th>Quoted Value (AED)</th><th>Actions</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">No opportunities in pipeline.</td></tr>'}</tbody></table></div>
             </div>"""
 
         # =====================================================================
@@ -1481,17 +1553,17 @@ def render_dashboard(
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="code" value="{code_esc}">
                         <input type="hidden" name="return_stage" value="Quotation & Negotiation">
-                        <button type="submit" class="btn-sm" style="background:#794A24;font-size:.72rem;padding:.22rem .5rem;">↩️ Return to Pipeline</button>
+                        <button type="submit" class="btn-sm" style="background:#FF5E1A;font-size:.72rem;padding:.22rem .5rem;">↩️ Return to Pipeline</button>
                       </form>
                       <form method="POST" action="/api/opportunity-delete" style="margin:0;" onsubmit="return confirm('Delete {code_esc}?');">
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="code" value="{code_esc}">
                         <input type="hidden" name="return_tab" value="projects">
-                        <button type="submit" class="btn-sm" style="background:#583111;font-size:.72rem;padding:.22rem .5rem;">🗑️</button>
+                        <button type="submit" class="btn-sm" style="background:#991B1B;font-size:.72rem;padding:.22rem .5rem;">🗑️</button>
                       </form>
                     </div>
                     <details style="margin-top:.35rem;">
-                      <summary style="cursor:pointer;color:#D4B483;font-size:.75rem;font-weight:600;">📁 Drive Folder ({html.escape(p['drive_folder_id'] or 'Not linked')})</summary>
+                      <summary style="cursor:pointer;color:#00E5A0;font-size:.75rem;font-weight:600;">📁 Drive Folder ({html.escape(p['drive_folder_id'] or 'Not linked')})</summary>
                       <form method="POST" action="/api/project-drive-folder" style="display:flex;gap:.3rem;flex-wrap:wrap;margin-top:.3rem;">
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="code" value="{code_esc}">
@@ -1522,7 +1594,7 @@ def render_dashboard(
             recent_drive_atts = list_drive_attachments(limit=25)
             drive_att_rows = "".join([
                 f"<tr><td><b>DRV-#{a['id']}</b></td><td><span class='badge'>{html.escape(a.get('category') or 'General')}</span></td>"
-                f"<td><a href='{html.escape(a['drive_url'])}' target='_blank' rel='noopener' style='color:#D4B483;font-weight:700;'>📎 {html.escape(a['file_name'])}</a></td>"
+                f"<td><a href='{html.escape(a['drive_url'])}' target='_blank' rel='noopener' style='color:#00E5A0;font-weight:700;'>📎 {html.escape(a['file_name'])}</a></td>"
                 f"<td>{html.escape(a.get('engagement_code') or 'General')}</td>"
                 f"<td>{html.escape(a.get('gpac_activity_id') or '—')}</td>"
                 f"<td><code>{html.escape(a.get('drive_file_id') or '—')}</code></td></tr>"
@@ -1531,11 +1603,11 @@ def render_dashboard(
 
             body_html = f"""
             <div class="card"><h3>🏗️ Active Projects ({len(projs)} Mobilized)</h3>
-              <table class="resp-table"><thead><tr><th>Project, Drive Folder & Pipeline Return</th><th>Macro Phase / Tech Drawing / Samples / Value (AED) / Payments / Save</th></tr></thead>
-              <tbody>{rows_html or '<tr><td colspan="2">No active projects yet. Click 🚀 Mobilize on any deal in Tab 3.</td></tr>'}</tbody></table>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>Project, Drive Folder & Pipeline Return</th><th>Macro Phase / Tech Drawing / Samples / Value (AED) / Payments / Save</th></tr></thead>
+              <tbody>{rows_html or '<tr><td colspan="2">No active projects yet. Click 🚀 Mobilize on any deal in Tab 3.</td></tr>'}</tbody></table></div>
             </div>
             <div class="card">
-              <h4 style="margin:0 0 .55rem 0;color:#D4B483;">📎 Attach Google Drive File / Photo Link (Metadata Only — Zero Binary Blobs)</h4>
+              <h4 style="margin:0 0 .55rem 0;color:#00E5A0;">📎 Attach Google Drive File / Photo Link (Metadata Only — Zero Binary Blobs)</h4>
               <form method="POST" action="/api/drive-attach" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.5rem;margin-bottom:.85rem;">
                 <input type="hidden" name="token" value="{tok}">
                 <input type="hidden" name="return_tab" value="projects">
@@ -1547,8 +1619,8 @@ def render_dashboard(
                 <input type="text" name="notes" placeholder="Notes (optional)">
                 <button type="submit" class="btn-exec">+ Link Drive File</button>
               </form>
-              <table class="resp-table"><thead><tr><th>ID</th><th>Category</th><th>File Link</th><th>Project</th><th>GPAC ACT</th><th>Drive File ID</th></tr></thead>
-              <tbody>{drive_att_rows}</tbody></table>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>ID</th><th>Category</th><th>File Link</th><th>Project</th><th>GPAC ACT</th><th>Drive File ID</th></tr></thead>
+              <tbody>{drive_att_rows}</tbody></table></div>
             </div>"""
 
         # =====================================================================
@@ -1557,9 +1629,9 @@ def render_dashboard(
         elif tab == "personal":
             if not personal_unlocked:
                 body_html = f"""
-                <div class="card" style="max-width:440px;margin:1.5rem auto;border-color:#936338;">
-                  <h3 style="margin:0 0 .5rem 0;color:#D4B483;">🔒 Personal Vault Locked</h3>
-                  <p style="margin:0 0 .9rem 0;color:#C2C5B2;font-size:.86rem;">
+                <div class="card" style="max-width:440px;margin:1.5rem auto;border-color:#38BDF8;">
+                  <h3 style="margin:0 0 .5rem 0;color:#00E5A0;">🔒 Personal Vault Locked</h3>
+                  <p style="margin:0 0 .9rem 0;color:#CBD5E1;font-size:.86rem;">
                     Enter your Personal Passcode to view Personal Tasks and Personal Notes/Ideas.
                     Personal records are strictly isolated from GPAC exports and Executive Agendas.
                   </p>
@@ -1576,7 +1648,7 @@ def render_dashboard(
                 for pit in p_items:
                     p_done = pit["status"] == "Completed"
                     p_btn = "↺" if p_done else "✓"
-                    p_style = "text-decoration:line-through;color:#9BA482;" if p_done else ""
+                    p_style = "text-decoration:line-through;color:#94A3B8;" if p_done else ""
                     p_sync_badge = f"<span class='badge'>{html.escape(pit['gcal_sync_status'])}</span>" if pit["gcal_sync_status"] else ""
                     p_sync_btn = (
                         f"<form method='POST' action='/api/calendar-sync-gcal' style='display:inline;margin:0;'>"
@@ -1589,7 +1661,7 @@ def render_dashboard(
                       <td>#{pit['id']}</td>
                       <td id="item-text-{pit['id']}" style="{p_style}">{html.escape(pit['content'])} {p_sync_badge}</td>
                       <td>{pit['due_date'] or '—'} {p_sync_btn}</td>
-                      <td><form method="POST" action="/api/item-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="item_id" value="{pit['id']}"><input type="hidden" name="tab" value="personal"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                      <td><form method="POST" action="/api/item-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="item_id" value="{pit['id']}"><input type="hidden" name="tab" value="personal"><button type="submit" class="btn-sm" style="background:#991B1B;">✕</button></form></td>
                     </tr>""")
                 rows_html = "".join(p_list)
 
@@ -1597,9 +1669,9 @@ def render_dashboard(
                     f"""<tr>
                       <td><b>NOTE-#{pn['id']}</b></td>
                       <td><span class="badge">{html.escape(pn['category'] or 'Personal')}</span></td>
-                      <td><b>{html.escape(pn['title'])}</b><br><small style="color:#C2C5B2;white-space:pre-wrap;">{html.escape(pn['body_md'] or '')}</small></td>
+                      <td><b>{html.escape(pn['title'])}</b><br><small style="color:#CBD5E1;white-space:pre-wrap;">{html.escape(pn['body_md'] or '')}</small></td>
                       <td><small>{html.escape(pn['tags'] or '—')}</small></td>
-                      <td><form method="POST" action="/api/note-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="note_id" value="{pn['id']}"><input type="hidden" name="return_tab" value="personal"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                      <td><form method="POST" action="/api/note-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="note_id" value="{pn['id']}"><input type="hidden" name="return_tab" value="personal"><button type="submit" class="btn-sm" style="background:#991B1B;">✕</button></form></td>
                     </tr>"""
                     for pn in p_notes
                 ]) or "<tr><td colspan='5'>No personal notes or ideas yet.</td></tr>"
@@ -1609,19 +1681,19 @@ def render_dashboard(
                 body_html = f"""
                 <div class="card">
                   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem;">
-                    <h3 style="margin:0;color:#D4B483;">🔓 Personal Vault — Tasks & Notes (Strictly Isolated from GPAC & Agendas)</h3>
+                    <h3 style="margin:0;color:#00E5A0;">🔓 Personal Vault — Tasks & Notes (Strictly Isolated from GPAC & Agendas)</h3>
                     <form method="POST" action="/api/personal-lock" style="margin:0;">
                       <input type="hidden" name="token" value="{tok}">
-                      <button type="submit" class="btn-sm" style="background:#583111;">🔒 Lock Personal Vault</button>
+                      <button type="submit" class="btn-sm" style="background:#991B1B;">🔒 Lock Personal Vault</button>
                     </form>
                   </div>
                   <form method="POST" action="/api/personal-add" style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem;">
                     <input type="hidden" name="token" value="{tok}"><input type="text" name="content" placeholder="Personal task..." required style="flex:1;"><input type="date" name="due_date"><button type="submit" class="btn-exec">+ Add Task</button>
                   </form>
-                  <table class="resp-table"><thead><tr><th>Done</th><th>ID</th><th>Task</th><th>Due / GCal</th><th>Del</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">None</td></tr>'}</tbody></table>
+                  <div class="table-wrap"><table class="resp-table"><thead><tr><th>Done</th><th>ID</th><th>Task</th><th>Due / GCal</th><th>Del</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">None</td></tr>'}</tbody></table></div>
                 </div>
                 <div class="card">
-                  <h4 style="margin:0 0 .55rem 0;color:#D4B483;">💡 Personal Notes & Ideas ({len(p_notes)})</h4>
+                  <h4 style="margin:0 0 .55rem 0;color:#00E5A0;">💡 Personal Notes & Ideas ({len(p_notes)})</h4>
                   <form method="POST" action="/api/note-add" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.5rem;margin-bottom:.85rem;">
                     <input type="hidden" name="token" value="{tok}">
                     <input type="hidden" name="is_personal" value="1">
@@ -1632,7 +1704,7 @@ def render_dashboard(
                     <input type="text" name="body_md" placeholder="Details / brainstorm..." style="grid-column:1 / -1;">
                     <button type="submit" class="btn-exec">+ Save Personal Note</button>
                   </form>
-                  <table class="resp-table"><thead><tr><th>ID</th><th>Category</th><th>Note / Idea</th><th>Tags</th><th>Del</th></tr></thead><tbody>{p_note_rows}</tbody></table>
+                  <div class="table-wrap"><table class="resp-table"><thead><tr><th>ID</th><th>Category</th><th>Note / Idea</th><th>Tags</th><th>Del</th></tr></thead><tbody>{p_note_rows}</tbody></table></div>
                 </div>"""
 
         # =====================================================================
@@ -1650,9 +1722,9 @@ def render_dashboard(
             mom_modal = ""
             if view_mom_id:
                 mom_txt_esc = html.escape(format_shareable_mom(view_mom_id))
-                mom_modal = f"""<div class="card" style="border:2px solid #936338;">
+                mom_modal = f"""<div class="card" style="border:2px solid #38BDF8;">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem;">
-                    <h3 style="margin:0;color:#D4B483;">📑 Shareable MOM (CAL-#{view_mom_id})</h3>
+                    <h3 style="margin:0;color:#00E5A0;">📑 Shareable MOM (CAL-#{view_mom_id})</h3>
                     <div>
                       <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('mom-box').innerText);this.innerText='✅ Copied!';">📋 Copy MOM</button>
                       <a href="/api/export-mom?appt_id={view_mom_id}&token={tok}" class="pill active">⬇ .TXT</a>
@@ -1666,7 +1738,7 @@ def render_dashboard(
             for ap in appts:
                 aid = ap["id"]
                 safe_mom = html.escape(ap["mom_summary"] or "")
-                mom_snip = f"<div style='margin-top:.3rem;padding:.45rem;background:#232A1E;border-radius:6px;font-size:.79rem;white-space:pre-wrap;'>{safe_mom[:280]}</div>" if safe_mom else ""
+                mom_snip = f"<div style='margin-top:.3rem;padding:.45rem;background:#111A2E;border-radius:6px;font-size:.79rem;white-space:pre-wrap;'>{safe_mom[:280]}</div>" if safe_mom else ""
                 gcal_st = ap["gcal_sync_status"] or "Not Synced"
                 gcal_ev_title = f"Event ID: {ap['gcal_event_id']}" if ap["gcal_event_id"] else "Not yet pushed to Google Calendar"
 
@@ -1680,17 +1752,17 @@ def render_dashboard(
                   </td>
                   <td>
                     <details style="margin-bottom:.35rem;">
-                      <summary style="cursor:pointer;color:#D4B483;font-size:.8rem;font-weight:700;">📝 Paste External Text MOM & Conclude</summary>
-                      <form method="POST" action="/api/calendar-conclude" style="margin-top:.4rem;background:#232A1E;padding:.55rem;border-radius:6px;border:1px solid #606849;">
+                      <summary style="cursor:pointer;color:#00E5A0;font-size:.8rem;font-weight:700;">📝 Paste External Text MOM & Conclude</summary>
+                      <form method="POST" action="/api/calendar-conclude" style="margin-top:.4rem;background:#111A2E;padding:.55rem;border-radius:6px;border:1px solid #263552;">
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="appt_id" value="{aid}">
-                        <textarea name="mom_input" rows="4" style="width:100%;background:#1C2218;color:#F2EFE9;border:1px solid #606849;border-radius:6px;margin-bottom:.35rem;padding:.4rem;" placeholder="Paste text MOM generated from Gemini or notes here...&#10;Lines starting with 'ACTION: Ashwin to...' auto-allocate tasks.">{safe_mom}</textarea>
+                        <textarea name="mom_input" rows="4" style="width:100%;background:#0D1526;color:#F8FAFC;border:1px solid #263552;border-radius:6px;margin-bottom:.35rem;padding:.4rem;" placeholder="Paste text MOM generated from Gemini or notes here...&#10;Lines starting with 'ACTION: Ashwin to...' auto-allocate tasks.">{safe_mom}</textarea>
                         <label style="font-size:.75rem;display:block;margin-bottom:.35rem;"><input type="checkbox" name="auto_tasks" value="1" checked> 📋 Auto-allocate 9-layer tasks from MOM action lines</label>
                         <button type="submit" class="btn-sm">💾 Save Text MOM & Mark Done</button>
                       </form>
                     </details>
                     <details style="margin-bottom:.35rem;">
-                      <summary style="cursor:pointer;color:#C2C5B2;font-size:.78rem;">⏳ Postpone</summary>
+                      <summary style="cursor:pointer;color:#CBD5E1;font-size:.78rem;">⏳ Postpone</summary>
                       <form method="POST" action="/api/calendar-postpone" style="display:flex;gap:.3rem;flex-wrap:wrap;margin-top:.3rem;">
                         <input type="hidden" name="token" value="{tok}"><input type="hidden" name="appt_id" value="{aid}">
                         <input type="date" name="new_date" value="{ap['appt_date']}" required>
@@ -1718,7 +1790,7 @@ def render_dashboard(
                     f"<a href='{html.escape(m['drive_doc_url'])}' target='_blank' rel='noopener' class='pill active'>📄 Drive Doc</a>"
                     if m.get("drive_doc_url") else ""
                 )
-                m_dec_snip = f"<br><small style='color:#D4B483;'>Decisions: {html.escape(m['decisions_md'][:160])}</small>" if m.get("decisions_md") else ""
+                m_dec_snip = f"<br><small style='color:#00E5A0;'>Decisions: {html.escape(m['decisions_md'][:160])}</small>" if m.get("decisions_md") else ""
                 mom_rows_html += f"""<tr>
                   <td><b>MOM-#{m['id']}</b><br><span class="badge">{html.escape(m.get('gpac_activity_id') or 'Unlinked')}</span></td>
                   <td>{html.escape(m.get('meeting_date') or '')}<br><small>{html.escape(m.get('engagement_code') or 'General')}</small></td>
@@ -1726,7 +1798,7 @@ def render_dashboard(
                   <td>
                     {m_doc_link}
                     <details style="margin-top:.3rem;">
-                      <summary style="cursor:pointer;color:#D4B483;font-size:.75rem;font-weight:600;">📎 Attach Drive Link</summary>
+                      <summary style="cursor:pointer;color:#00E5A0;font-size:.75rem;font-weight:600;">📎 Attach Drive Link</summary>
                       <form method="POST" action="/api/drive-attach" style="display:flex;flex-direction:column;gap:.28rem;margin-top:.3rem;">
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="mom_id" value="{m['id']}">
@@ -1755,9 +1827,9 @@ def render_dashboard(
                 <button type="submit" class="btn-exec">+ Book & Sync GCal</button>
               </form>
             </div>
-            <div class="card"><table class="resp-table"><thead><tr><th>ID & GCal</th><th>Date</th><th>Visit & Text MOM</th><th>MOM Entry, GCal Sync & ICS</th></tr></thead><tbody>{cal_rows or '<tr><td colspan="4">No appointments booked yet.</td></tr>'}</tbody></table></div>
+            <div class="card"><div class="table-wrap"><table class="resp-table"><thead><tr><th>ID & GCal</th><th>Date</th><th>Visit & Text MOM</th><th>MOM Entry, GCal Sync & ICS</th></tr></thead><tbody>{cal_rows or '<tr><td colspan="4">No appointments booked yet.</td></tr>'}</tbody></table></div></div>
             <div class="card">
-              <h4 style="margin:0 0 .55rem 0;color:#D4B483;">📝 Structured Meeting Minutes Linked to GPAC (`meeting_minutes`)</h4>
+              <h4 style="margin:0 0 .55rem 0;color:#00E5A0;">📝 Structured Meeting Minutes Linked to GPAC (`meeting_minutes`)</h4>
               <form method="POST" action="/api/mom-create" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.5rem;margin-bottom:.85rem;">
                 <input type="hidden" name="token" value="{tok}">
                 <input type="hidden" name="return_tab" value="calendar">
@@ -1772,8 +1844,8 @@ def render_dashboard(
                 <input type="text" name="action_items" placeholder="Action items (semicolon-separated)">
                 <button type="submit" class="btn-exec">+ Save Linked MOM</button>
               </form>
-              <table class="resp-table"><thead><tr><th>MOM / GPAC</th><th>Date / Project</th><th>Client & Summary</th><th>Drive Links</th></tr></thead>
-              <tbody>{mom_rows_html or '<tr><td colspan="4">No structured MOMs logged yet.</td></tr>'}</tbody></table>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>MOM / GPAC</th><th>Date / Project</th><th>Client & Summary</th><th>Drive Links</th></tr></thead>
+              <tbody>{mom_rows_html or '<tr><td colspan="4">No structured MOMs logged yet.</td></tr>'}</tbody></table></div>
             </div>"""
 
         # =====================================================================
@@ -1785,11 +1857,11 @@ def render_dashboard(
             bundle = generate_eod_bundle(eff_date)
 
             act_pills = "".join([
-                f"<div style='background:#232A1E;border:1px solid #606849;border-radius:6px;padding:.45rem .7rem;display:flex;justify-content:space-between;align-items:center;'>"
-                f"<span>{html.escape(atype)}</span><strong style='color:#D4B483;font-size:1rem;'>{ stats['act_by_type'].get(atype, 0) }</strong></div>"
+                f"<div style='background:#111A2E;border:1px solid #263552;border-radius:6px;padding:.45rem .7rem;display:flex;justify-content:space-between;align-items:center;'>"
+                f"<span>{html.escape(atype)}</span><strong style='color:#00E5A0;font-size:1rem;'>{ stats['act_by_type'].get(atype, 0) }</strong></div>"
                 for atype in GPAC_ACTIVITY_TYPES
                 if stats["act_by_type"].get(atype, 0) > 0
-            ]) or "<p style='margin:0;color:#9BA482;font-size:.82rem;'>No field activities logged for this week range yet.</p>"
+            ]) or "<p style='margin:0;color:#94A3B8;font-size:.82rem;'>No field activities logged for this week range yet.</p>"
 
             pipe_stage_rows = "".join([
                 f"<tr><td><b>{html.escape(ps['stage'])}</b></td><td>{ps['cnt']}</td><td>AED {float(ps['val_aed']):,.0f}</td><td>AED {float(ps['w_aed']):,.0f}</td></tr>"
@@ -1810,8 +1882,8 @@ def render_dashboard(
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem;">
                 <div>
-                  <h3 style="margin:0;color:#D4B483;">📈 GPAC Weekly Performance Dashboard ({stats['week_start']} to {stats['week_end']})</h3>
-                  <small style="color:#C2C5B2;">100% Isolated from Internal Tasks — Tracks Field Activities, Collections, Sales Actuals, Marketing & Pipeline</small>
+                  <h3 style="margin:0;color:#00E5A0;">📈 GPAC Weekly Performance Dashboard ({stats['week_start']} to {stats['week_end']})</h3>
+                  <small style="color:#CBD5E1;">100% Isolated from Internal Tasks — Tracks Field Activities, Collections, Sales Actuals, Marketing & Pipeline</small>
                 </div>
                 <div style="display:flex;gap:.35rem;flex-wrap:wrap;">
                   <a href="/?tab=gpac&week_start={stats['prev_week_start']}&token={tok}" class="pill">◀ Prev Week</a>
@@ -1820,33 +1892,33 @@ def render_dashboard(
                 </div>
               </div>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:.7rem;margin-bottom:.85rem;">
-                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
-                  <small style="color:#9BA482;">🗂️ ACTIVITIES (THIS WEEK)</small>
-                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['act_week_total']} <span style="font-size:.8rem;color:#C2C5B2;font-weight:400;">({stats['act_all_total']} Total)</span></div>
-                  <small style="color:#D4B483;">Quality Score: 100%</small>
+                <div style="background:#111A2E;border:1px solid #38BDF8;border-radius:8px;padding:.8rem;">
+                  <small style="color:#94A3B8;">🗂️ ACTIVITIES (THIS WEEK)</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F8FAFC;margin:.2rem 0;">{stats['act_week_total']} <span style="font-size:.8rem;color:#CBD5E1;font-weight:400;">({stats['act_all_total']} Total)</span></div>
+                  <small style="color:#00E5A0;">Quality Score: 100%</small>
                 </div>
-                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
-                  <small style="color:#9BA482;">💰 COLLECTIONS (THIS WEEK)</small>
-                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['col_week_cnt']} Follow-ups</div>
-                  <small style="color:#D4B483;">Rcvd: AED {stats['col_week_rcvd']:,.0f} / Due: AED {stats['col_week_due']:,.0f}</small>
+                <div style="background:#111A2E;border:1px solid #38BDF8;border-radius:8px;padding:.8rem;">
+                  <small style="color:#94A3B8;">💰 COLLECTIONS (THIS WEEK)</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F8FAFC;margin:.2rem 0;">{stats['col_week_cnt']} Follow-ups</div>
+                  <small style="color:#00E5A0;">Rcvd: AED {stats['col_week_rcvd']:,.0f} / Due: AED {stats['col_week_due']:,.0f}</small>
                 </div>
-                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
-                  <small style="color:#9BA482;">🏆 SALES ACTUALS (THIS WEEK)</small>
-                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['ord_week_cnt']} Orders</div>
-                  <small style="color:#D4B483;">Booked: AED {stats['ord_week_val']:,.0f}</small>
+                <div style="background:#111A2E;border:1px solid #38BDF8;border-radius:8px;padding:.8rem;">
+                  <small style="color:#94A3B8;">🏆 SALES ACTUALS (THIS WEEK)</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F8FAFC;margin:.2rem 0;">{stats['ord_week_cnt']} Orders</div>
+                  <small style="color:#00E5A0;">Booked: AED {stats['ord_week_val']:,.0f}</small>
                 </div>
-                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
-                  <small style="color:#9BA482;">📣 MARKETING & NEW OPPS</small>
-                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['mkt_week_total']} Posts | {stats['pipe_week_new']} Opps</div>
-                  <small style="color:#D4B483;">Active B2B Reach</small>
+                <div style="background:#111A2E;border:1px solid #38BDF8;border-radius:8px;padding:.8rem;">
+                  <small style="color:#94A3B8;">📣 MARKETING & NEW OPPS</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F8FAFC;margin:.2rem 0;">{stats['mkt_week_total']} Posts | {stats['pipe_week_new']} Opps</div>
+                  <small style="color:#00E5A0;">Active B2B Reach</small>
                 </div>
               </div>
-              <h4 style="margin:0 0 .45rem 0;color:#C2C5B2;">🗂️ This Week's Activities Breakdown by Category</h4>
+              <h4 style="margin:0 0 .45rem 0;color:#CBD5E1;">🗂️ This Week's Activities Breakdown by Category</h4>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.45rem;">{act_pills}</div>
             </div>
 
             <div class="card">
-              <h4 style="margin:0 0 .55rem 0;color:#D4B483;">➕ Quick Manual GPAC Entry (Activities / Collection / Sales Actuals / Marketing)</h4>
+              <h4 style="margin:0 0 .55rem 0;color:#00E5A0;">➕ Quick Manual GPAC Entry (Activities / Collection / Sales Actuals / Marketing)</h4>
               <form method="POST" action="/api/gpac-manual-log" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.5rem;">
                 <input type="hidden" name="token" value="{tok}">
                 <input type="hidden" name="return_tab" value="gpac">
@@ -1868,23 +1940,23 @@ def render_dashboard(
 
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:1rem;">
               <div class="card">
-                <h4 style="margin:0 0 .5rem 0;color:#D4B483;">📊 GPAC Pipeline Value by Stage</h4>
-                <table class="resp-table"><thead><tr><th>GPAC Stage</th><th>Count</th><th>Gross AED</th><th>Weighted AED</th></tr></thead><tbody>{pipe_stage_rows}</tbody></table>
+                <h4 style="margin:0 0 .5rem 0;color:#00E5A0;">📊 GPAC Pipeline Value by Stage</h4>
+                <div class="table-wrap"><table class="resp-table"><thead><tr><th>GPAC Stage</th><th>Count</th><th>Gross AED</th><th>Weighted AED</th></tr></thead><tbody>{pipe_stage_rows}</tbody></table></div>
               </div>
               <div class="card">
-                <h4 style="margin:0 0 .5rem 0;color:#D4B483;">💰 Latest GPAC Collection Logs</h4>
-                <table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Client</th><th>Due</th><th>Rcvd</th><th>Status</th></tr></thead><tbody>{rec_col_rows}</tbody></table>
+                <h4 style="margin:0 0 .5rem 0;color:#00E5A0;">💰 Latest GPAC Collection Logs</h4>
+                <div class="table-wrap"><table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Client</th><th>Due</th><th>Rcvd</th><th>Status</th></tr></thead><tbody>{rec_col_rows}</tbody></table></div>
               </div>
             </div>
 
             <div class="card">
-              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">🗂️ Latest GPAC Field Activities</h4>
-              <table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Client</th><th>Category</th><th>Result</th></tr></thead><tbody>{rec_act_rows}</tbody></table>
+              <h4 style="margin:0 0 .5rem 0;color:#00E5A0;">🗂️ Latest GPAC Field Activities</h4>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Client</th><th>Category</th><th>Result</th></tr></thead><tbody>{rec_act_rows}</tbody></table></div>
             </div>
 
-            <div class="card" style="border-color:#936338;">
+            <div class="card" style="border-color:#38BDF8;">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem;">
-                <h3 style="margin:0;color:#D4B483;">📦 GPAC 5-Tab Export Payload ({eff_date}) — Zero Task Leakage</h3>
+                <h3 style="margin:0;color:#00E5A0;">📦 GPAC 5-Tab Export Payload ({eff_date}) — Zero Task Leakage</h3>
                 <div style="display:flex;gap:.35rem;flex-wrap:wrap;">
                   <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('gpac-json-code').innerText);this.innerText='✅ Copied!';">📋 Copy JSON</button>
                   <a href="/?tab=gpac&gpac_date={today_str}&token={tok}" class="pill {'active' if eff_date==today_str else ''}">Today</a>
@@ -1917,17 +1989,17 @@ def render_dashboard(
             n_rows = "".join([
                 f"""<tr>
                   <td><b>NOTE-#{n['id']}</b><br><span class="badge">{html.escape(n['category'] or 'Note')}</span></td>
-                  <td><b>{html.escape(n['title'])}</b><br><small style="color:#C2C5B2;white-space:pre-wrap;">{html.escape(n['body_md'] or '')}</small></td>
+                  <td><b>{html.escape(n['title'])}</b><br><small style="color:#CBD5E1;white-space:pre-wrap;">{html.escape(n['body_md'] or '')}</small></td>
                   <td>{html.escape(n['eng_code'] or n['domain'] or 'WORK')}{(' — ' + html.escape(n['eng_client'])) if n['eng_client'] else ''}</td>
                   <td><small>{html.escape(n['tags'] or '—')}</small></td>
-                  <td><form method="POST" action="/api/note-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="note_id" value="{n['id']}"><input type="hidden" name="return_tab" value="notes"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                  <td><form method="POST" action="/api/note-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="note_id" value="{n['id']}"><input type="hidden" name="return_tab" value="notes"><button type="submit" class="btn-sm" style="background:#991B1B;">✕</button></form></td>
                 </tr>"""
                 for n in w_notes
             ]) or "<tr><td colspan='5'>No work notes or ideas captured yet.</td></tr>"
 
             body_html = f"""
             <div class="card">
-              <h3 style="margin:0 0 .6rem 0;color:#D4B483;">💡 Work Notes, Ideas & Brainstorms (Isolated from GPAC & Personal Vault)</h3>
+              <h3 style="margin:0 0 .6rem 0;color:#00E5A0;">💡 Work Notes, Ideas & Brainstorms (Isolated from GPAC & Personal Vault)</h3>
               <form method="POST" action="/api/note-add" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:.5rem;">
                 <input type="hidden" name="token" value="{tok}">
                 <input type="hidden" name="is_personal" value="0">
@@ -1941,64 +2013,307 @@ def render_dashboard(
               </form>
             </div>
             <div class="card">
-              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">📚 Captured Work Notes & Ideas ({len(w_notes)})</h4>
-              <table class="resp-table"><thead><tr><th>ID / Category</th><th>Title & Notes</th><th>Project / Domain</th><th>Tags</th><th>Del</th></tr></thead>
-              <tbody>{n_rows}</tbody></table>
+              <h4 style="margin:0 0 .5rem 0;color:#00E5A0;">📚 Captured Work Notes & Ideas ({len(w_notes)})</h4>
+              <div class="table-wrap"><table class="resp-table"><thead><tr><th>ID / Category</th><th>Title & Notes</th><th>Project / Domain</th><th>Tags</th><th>Del</th></tr></thead>
+              <tbody>{n_rows}</tbody></table></div>
             </div>"""
 
     banner_box = f"<div class='banner'>{html.escape(eff_banner)}</div>" if eff_banner else ""
 
     return HTMLResponse(f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>800Retail Multi-Agent Console v3.4</title>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>800Retail Executive Console</title>
 <style>
 :root {{
-  --bg-deep: #2F3829;
-  --bg-darker: #232A1E;
-  --bg-card: #414A37;
-  --border-moss: #606849;
-  --sage-muted: #9BA482;
-  --sage-light: #C2C5B2;
-  --text-cream: #F2EFE9;
-  --wood-dark: #583111;
-  --wood-primary: #794A24;
-  --wood-hover: #936338;
-  --ochre-warm: #A88B67;
-  --ochre-bright: #D4B483;
+  --bg-deep: #0B1220;
+  --bg-darker: #111A2E;
+  --bg-card: #162238;
+  --border-line: #263552;
+  --text-muted: #94A3B8;
+  --text-soft: #CBD5E1;
+  --text-main: #F8FAFC;
+  --accent-volt: #00E5A0;
+  --accent-volt-dark: #00B884;
+  --accent-orange: #FF5E1A;
+  --accent-sky: #38BDF8;
+  --danger: #DC2626;
+  --danger-dark: #991B1B;
 }}
-body {{ background:var(--bg-deep); color:var(--text-cream); font-family:system-ui,-apple-system,sans-serif; margin:0; padding:1rem 1rem 4.8rem 1rem; }}
-.container {{ max-width:1300px; margin:0 auto; }}
-header {{ display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-moss); padding-bottom:.75rem; margin-bottom:.85rem; flex-wrap:wrap; gap:.6rem; }}
-.nav-tabs {{ display:flex; gap:.4rem; flex-wrap:wrap; }}
-.tab-link {{ padding:.5rem .85rem; border-radius:8px; background:var(--bg-card); color:var(--sage-light); text-decoration:none; font-size:.83rem; font-weight:600; border:1px solid var(--border-moss); transition:all .15s ease; }}
-.tab-link:hover {{ border-color:var(--ochre-warm); color:#fff; }}
-.tab-link.active {{ background:var(--wood-primary); color:var(--text-cream); border-color:var(--ochre-bright); box-shadow:0 2px 8px rgba(0,0,0,0.3); }}
-.card {{ background:var(--bg-card); border:1px solid var(--border-moss); padding:1.05rem; border-radius:10px; margin-bottom:1rem; box-shadow:0 4px 12px rgba(0,0,0,0.2); }}
-.dictation-box {{ width:100%; min-height:105px; box-sizing:border-box; padding:.8rem; border-radius:8px; border:2px solid var(--ochre-warm); background:var(--bg-darker); color:var(--text-cream); font-size:15px; margin-bottom:.6rem; }}
-.dictation-box:focus {{ outline:none; border-color:var(--ochre-bright); }}
-input, select {{ background:var(--bg-darker); color:var(--text-cream); border:1px solid var(--border-moss); padding:.5rem .65rem; border-radius:6px; font-size:.84rem; }}
-input::placeholder, textarea::placeholder {{ color:var(--sage-muted); }}
-.btn-exec {{ padding:.6rem 1.2rem; border-radius:6px; border:1px solid var(--ochre-warm); background:var(--wood-primary); color:var(--text-cream); font-weight:700; cursor:pointer; }}
-.btn-exec:hover {{ background:var(--wood-hover); }}
-.btn-gpac {{ padding:.55rem .9rem; border-radius:6px; border:1px solid var(--ochre-warm); background:var(--wood-dark); color:var(--ochre-bright); font-weight:700; font-size:.82rem; text-decoration:none; }}
-.btn-agenda {{ padding:.55rem .9rem; border-radius:6px; border:1px solid var(--sage-muted); background:var(--border-moss); color:var(--text-cream); font-weight:700; font-size:.82rem; text-decoration:none; }}
-.btn-secondary {{ padding:.5rem .85rem; border-radius:6px; border:1px solid var(--border-moss); background:var(--bg-darker); color:var(--sage-light); font-size:.82rem; cursor:pointer; }}
-.btn-sm {{ background:var(--wood-primary); color:var(--text-cream); border:1px solid var(--ochre-warm); padding:.32rem .65rem; border-radius:5px; cursor:pointer; font-size:.78rem; font-weight:600; }}
-.btn-sm:hover {{ background:var(--wood-hover); }}
-.banner {{ background:var(--wood-dark); border:1px solid var(--ochre-warm); border-left:5px solid var(--ochre-bright); padding:.85rem 1rem; border-radius:8px; margin-bottom:1rem; white-space:pre-wrap; font-size:.86rem; color:var(--text-cream); }}
-.codeblock {{ background:var(--bg-darker); color:var(--ochre-bright); border:1px solid var(--border-moss); padding:.85rem; border-radius:8px; font-family:monospace; font-size:.8rem; overflow-x:auto; max-height:350px; white-space:pre-wrap; margin:0; }}
-.pill {{ padding:.28rem .62rem; border-radius:6px; background:var(--bg-darker); color:var(--sage-light); text-decoration:none; font-size:.76rem; border:1px solid var(--border-moss); display:inline-block; }}
-.pill.active {{ background:var(--ochre-warm); color:var(--bg-darker); font-weight:700; border-color:var(--ochre-bright); }}
-.task-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(390px,1fr)); gap:.8rem; margin-bottom:1rem; }}
-.task-card {{ background:var(--bg-darker); border:1px solid var(--border-moss); border-radius:9px; padding:.85rem 1rem; box-shadow:0 3px 8px rgba(0,0,0,0.22); }}
+* {{ box-sizing:border-box; }}
+body {{
+  background:radial-gradient(circle at top right, #14223D 0%, var(--bg-deep) 55%);
+  color:var(--text-main);
+  font-family:'Segoe UI',system-ui,-apple-system,BlinkMacSystemFont,sans-serif;
+  margin:0;
+  padding:.75rem .85rem 5.5rem .85rem;
+  font-variant-numeric:tabular-nums;
+  -webkit-tap-highlight-color:transparent;
+}}
+.container {{ max-width:1280px; margin:0 auto; }}
+header {{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  background:rgba(17,26,46,0.92);
+  backdrop-filter:blur(10px);
+  border:1px solid var(--border-line);
+  border-radius:14px;
+  padding:.65rem .85rem;
+  margin-bottom:.85rem;
+  flex-wrap:wrap;
+  gap:.6rem;
+}}
+.brand-row {{ display:flex; align-items:center; gap:.55rem; flex-wrap:wrap; }}
+.brand-pill {{
+  background:var(--accent-volt);
+  color:#06121A;
+  font-weight:900;
+  font-size:.72rem;
+  letter-spacing:.1em;
+  text-transform:uppercase;
+  padding:.24rem .55rem;
+  border-radius:999px;
+}}
+.kpi-strip {{ display:flex; gap:.35rem; flex-wrap:wrap; align-items:center; }}
+.kpi-chip {{
+  font-size:.74rem;
+  font-weight:700;
+  color:var(--text-soft);
+  background:var(--bg-deep);
+  border:1px solid var(--border-line);
+  padding:.22rem .55rem;
+  border-radius:999px;
+}}
+.kpi-chip b {{ color:var(--accent-volt); }}
+.nav-tabs {{ display:flex; gap:.38rem; flex-wrap:wrap; align-items:center; }}
+.tab-link {{
+  padding:.52rem .82rem;
+  border-radius:999px;
+  background:var(--bg-deep);
+  color:var(--text-soft);
+  text-decoration:none;
+  font-size:.82rem;
+  font-weight:700;
+  border:1px solid var(--border-line);
+  transition:transform .12s ease, border-color .15s ease, background .15s ease;
+  white-space:nowrap;
+  min-height:38px;
+  display:inline-flex;
+  align-items:center;
+  gap:.28rem;
+}}
+.tab-link:hover {{ border-color:var(--accent-volt); color:#fff; transform:translateY(-1px); }}
+.tab-link.active {{
+  background:linear-gradient(135deg, var(--accent-volt), var(--accent-volt-dark));
+  color:#06121A;
+  border-color:var(--accent-volt);
+  box-shadow:0 4px 14px rgba(0,229,160,0.28);
+}}
+.tab-link.lock-btn {{
+  background:rgba(220,38,38,0.16);
+  color:#FCA5A5;
+  border-color:rgba(220,38,38,0.45);
+}}
+.card {{
+  background:var(--bg-card);
+  border:1px solid var(--border-line);
+  padding:1rem;
+  border-radius:14px;
+  margin-bottom:.9rem;
+  box-shadow:0 8px 24px rgba(0,0,0,0.28);
+}}
+.dictation-box {{
+  width:100%;
+  min-height:110px;
+  padding:.85rem;
+  border-radius:12px;
+  border:2px solid var(--border-line);
+  background:var(--bg-darker);
+  color:var(--text-main);
+  font-size:16px;
+  line-height:1.45;
+  margin-bottom:.65rem;
+}}
+.dictation-box:focus {{ outline:none; border-color:var(--accent-volt); box-shadow:0 0 0 3px rgba(0,229,160,0.16); }}
+input, select, textarea {{
+  background:var(--bg-darker);
+  color:var(--text-main);
+  border:1px solid var(--border-line);
+  padding:.58rem .75rem;
+  border-radius:10px;
+  font-size:15px;
+  min-height:42px;
+}}
+input:focus, select:focus, textarea:focus {{ outline:none; border-color:var(--accent-sky); }}
+input[type="checkbox"] {{ min-height:auto; width:18px; height:18px; accent-color:var(--accent-volt); vertical-align:middle; }}
+input::placeholder, textarea::placeholder {{ color:var(--text-muted); }}
+.btn-exec {{
+  padding:.65rem 1.2rem;
+  border-radius:10px;
+  border:none;
+  background:linear-gradient(135deg, var(--accent-volt), var(--accent-volt-dark));
+  color:#06121A;
+  font-weight:800;
+  font-size:.9rem;
+  min-height:44px;
+  cursor:pointer;
+  box-shadow:0 4px 14px rgba(0,229,160,0.22);
+}}
+.btn-exec:hover {{ filter:brightness(1.07); }}
+.btn-gpac {{
+  padding:.58rem .95rem;
+  border-radius:10px;
+  border:1px solid rgba(255,94,26,0.55);
+  background:rgba(255,94,26,0.16);
+  color:#FF9E75;
+  font-weight:800;
+  font-size:.82rem;
+  text-decoration:none;
+  min-height:40px;
+  display:inline-flex;
+  align-items:center;
+}}
+.btn-agenda {{
+  padding:.58rem .95rem;
+  border-radius:10px;
+  border:1px solid rgba(56,189,248,0.5);
+  background:rgba(56,189,248,0.14);
+  color:#7DD3FC;
+  font-weight:800;
+  font-size:.82rem;
+  text-decoration:none;
+  min-height:40px;
+  display:inline-flex;
+  align-items:center;
+}}
+.btn-secondary {{
+  padding:.55rem .9rem;
+  border-radius:10px;
+  border:1px solid var(--border-line);
+  background:var(--bg-darker);
+  color:var(--text-soft);
+  font-size:.82rem;
+  font-weight:700;
+  min-height:40px;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+}}
+.btn-secondary:hover {{ border-color:var(--accent-sky); color:#fff; }}
+.btn-sm {{
+  background:var(--accent-orange);
+  color:#0B1220;
+  border:none;
+  padding:.38rem .72rem;
+  border-radius:8px;
+  cursor:pointer;
+  font-size:.78rem;
+  font-weight:800;
+  min-height:34px;
+}}
+.btn-sm:hover {{ filter:brightness(1.08); }}
+.banner {{
+  background:linear-gradient(90deg, rgba(0,229,160,0.14), rgba(56,189,248,0.08));
+  border:1px solid rgba(0,229,160,0.45);
+  border-left:5px solid var(--accent-volt);
+  padding:.85rem 1rem;
+  border-radius:12px;
+  margin-bottom:.9rem;
+  white-space:pre-wrap;
+  font-size:.86rem;
+  color:var(--text-main);
+}}
+.codeblock {{
+  background:var(--bg-darker);
+  color:var(--accent-volt);
+  border:1px solid var(--border-line);
+  padding:.85rem;
+  border-radius:10px;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+  font-size:.8rem;
+  overflow-x:auto;
+  max-height:350px;
+  white-space:pre-wrap;
+  margin:0;
+}}
+.chip-strip {{
+  margin-top:.65rem;
+  display:flex;
+  gap:.4rem;
+  overflow-x:auto;
+  padding-bottom:.25rem;
+  -webkit-overflow-scrolling:touch;
+  scrollbar-width:thin;
+}}
+.pill {{
+  padding:.34rem .7rem;
+  border-radius:999px;
+  background:var(--bg-darker);
+  color:var(--text-soft);
+  text-decoration:none;
+  font-size:.77rem;
+  font-weight:700;
+  border:1px solid var(--border-line);
+  display:inline-flex;
+  align-items:center;
+  white-space:nowrap;
+  min-height:32px;
+}}
+.pill:hover {{ border-color:var(--accent-sky); color:#fff; }}
+.pill.active {{
+  background:var(--accent-volt);
+  color:#06121A;
+  font-weight:800;
+  border-color:var(--accent-volt);
+}}
+.task-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(360px,1fr)); gap:.8rem; margin-bottom:1rem; }}
+.task-card {{
+  background:var(--bg-darker);
+  border:1px solid var(--border-line);
+  border-radius:12px;
+  padding:.9rem 1rem;
+  box-shadow:0 4px 12px rgba(0,0,0,0.22);
+}}
+.table-wrap {{ width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border-radius:10px; }}
 table {{ width:100%; border-collapse:collapse; font-size:.84rem; }}
-th, td {{ padding:.55rem .65rem; text-align:left; border-bottom:1px solid var(--border-moss); vertical-align:top; }}
-th {{ color:var(--ochre-bright); background:var(--bg-darker); font-weight:700; }}
-.badge {{ padding:.16rem .45rem; border-radius:4px; font-size:.72rem; background:var(--border-moss); color:var(--text-cream); display:inline-block; }}
+th, td {{ padding:.6rem .65rem; text-align:left; border-bottom:1px solid var(--border-line); vertical-align:top; }}
+th {{ color:var(--accent-volt); background:var(--bg-darker); font-weight:800; font-size:.76rem; text-transform:uppercase; letter-spacing:.04em; }}
+.badge {{
+  padding:.18rem .5rem;
+  border-radius:999px;
+  font-size:.72rem;
+  font-weight:700;
+  background:#1E2D4A;
+  color:var(--text-soft);
+  display:inline-block;
+}}
 @media (max-width: 768px) {{
-  .task-grid {{ grid-template-columns:1fr; }}
-  .nav-tabs {{ position:fixed; bottom:0; left:0; right:0; background:var(--bg-darker); border-top:1px solid var(--border-moss); padding:.35rem; z-index:999; justify-content:space-around; }}
-  .tab-link {{ padding:.38rem .4rem; font-size:.7rem; flex:1; text-align:center; }}
+  body {{ padding:.55rem .55rem 5.4rem .55rem; }}
+  .card {{ padding:.8rem; border-radius:12px; }}
+  .task-grid {{ grid-template-columns:1fr; gap:.65rem; }}
+  header {{ padding:.55rem .7rem; }}
+  .nav-tabs {{
+    position:fixed;
+    bottom:0; left:0; right:0;
+    background:rgba(11,18,32,0.96);
+    backdrop-filter:blur(12px);
+    border-top:1px solid var(--border-line);
+    padding:.45rem .5rem calc(.45rem + env(safe-area-inset-bottom, 0px)) .5rem;
+    z-index:999;
+    flex-wrap:nowrap;
+    overflow-x:auto;
+    justify-content:flex-start;
+    gap:.35rem;
+    -webkit-overflow-scrolling:touch;
+  }}
+  .tab-link {{
+    padding:.45rem .75rem;
+    font-size:.78rem;
+    min-height:42px;
+    flex:0 0 auto;
+  }}
+  .btn-exec, .btn-secondary, .btn-agenda, .btn-gpac {{ width:auto; font-size:.82rem; }}
+  table {{ min-width:560px; }}
 }}
 </style>
 <script>
@@ -2018,20 +2333,25 @@ async function ajaxToggleItem(itemId, btnEl) {{
 </script></head><body>
 <div class="container">
   <header>
-    <div>
-      <strong style="font-size:1.15rem;color:var(--ochre-bright);">800Retail Multi-Agent Executive Console v3.4</strong>
-      <span style="font-size:.76rem;color:var(--sage-light);margin-left:.5rem;">({counts['stks']} Roster | {counts['tasks']} Open Tasks | {counts['gpac_week']} GPAC This Week)</span>
+    <div class="brand-row">
+      <span class="brand-pill">800RETAIL</span>
+      <strong style="font-size:1.05rem;color:var(--text-main);letter-spacing:-.01em;">Exec Console</strong>
+      <div class="kpi-strip">
+        <span class="kpi-chip">Tasks <b>{counts['tasks']}</b></span>
+        <span class="kpi-chip">Today <b>{counts['appts_today']}</b></span>
+        <span class="kpi-chip">GPAC <b>{counts['gpac_week']}</b></span>
+      </div>
     </div>
     <nav class="nav-tabs">
-      <a href="/?tab=entry&token={tok}" class="tab-link {'active' if tab=='entry' else ''}">1. 🧭 Agents</a>
-      <a href="/?tab=retrieval&token={tok}" class="tab-link {'active' if tab=='retrieval' else ''}">2. 🔍 Agenda ({counts['tasks']})</a>
-      <a href="/?tab=sales&token={tok}" class="tab-link {'active' if tab=='sales' else ''}">3. 📊 Pipeline ({counts['opps']})</a>
-      <a href="/?tab=projects&token={tok}" class="tab-link {'active' if tab=='projects' else ''}">4. 🏗️ Projects ({counts['active_projs']})</a>
-      <a href="/?tab=personal&token={tok}" class="tab-link {'active' if tab=='personal' else ''}">5. {'🔓 Personal (' + str(counts['personal']) + ')' if personal_unlocked else '🔒 Personal'}</a>
-      <a href="/?tab=calendar&token={tok}" class="tab-link {'active' if tab=='calendar' else ''}">6. 📅 Calendar ({counts['appts']})</a>
-      <a href="/?tab=gpac&token={tok}" class="tab-link {'active' if tab=='gpac' else ''}">7. 📈 GPAC ({counts['gpac_week']})</a>
-      <a href="/?tab=notes&token={tok}" class="tab-link {'active' if tab=='notes' else ''}">8. 💡 Notes ({counts['notes']})</a>
-      <a href="/logout" class="tab-link" style="background:#583111;color:#F2EFE9;border-color:#936338;" title="Terminate Session & Clear Cookie">🔒 Lock</a>
+      <a href="/?tab=entry&token={tok}" class="tab-link {'active' if tab=='entry' else ''}">🧭 Agents</a>
+      <a href="/?tab=retrieval&token={tok}" class="tab-link {'active' if tab=='retrieval' else ''}">🔍 Tasks ({counts['tasks']})</a>
+      <a href="/?tab=sales&token={tok}" class="tab-link {'active' if tab=='sales' else ''}">📊 Pipeline ({counts['opps']})</a>
+      <a href="/?tab=projects&token={tok}" class="tab-link {'active' if tab=='projects' else ''}">🏗️ Projects ({counts['active_projs']})</a>
+      <a href="/?tab=personal&token={tok}" class="tab-link {'active' if tab=='personal' else ''}">{'🔓 Personal (' + str(counts['personal']) + ')' if personal_unlocked else '🔒 Personal'}</a>
+      <a href="/?tab=calendar&token={tok}" class="tab-link {'active' if tab=='calendar' else ''}">📅 Calendar ({counts['appts']})</a>
+      <a href="/?tab=gpac&token={tok}" class="tab-link {'active' if tab=='gpac' else ''}">📈 GPAC ({counts['gpac_week']})</a>
+      <a href="/?tab=notes&token={tok}" class="tab-link {'active' if tab=='notes' else ''}">💡 Notes ({counts['notes']})</a>
+      <a href="/logout" class="tab-link lock-btn" title="Terminate Session & Clear Cookie">🔒 Lock</a>
     </nav>
   </header>
   {banner_box}{body_html}
