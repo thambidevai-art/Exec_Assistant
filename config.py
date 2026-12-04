@@ -16,6 +16,8 @@ os.makedirs(MOM_UPLOAD_DIR, exist_ok=True)
 APP_PORT = int(os.getenv("EXEC_APP_PORT", "8002"))
 ACCESS_TOKEN = "2321-thambi-0311"  # Hard-locked: prevents env var override
 COOKIE_NAME = "exec_auth_token_v3"        # Rotated cookie name
+PERSONAL_COOKIE_NAME = "exec_personal_unlock_v1"
+PERSONAL_PASSCODE = os.getenv("PERSONAL_PASSCODE", "2321").strip() or "2321"
 SALESPERSON = "Mohammed"
 
 # Default: Free Abu Dhabi IFM API Key (10M+ free tokens/day)
@@ -30,8 +32,10 @@ BACKUP_LLM_ENABLED = False
 # Google Calendar & Google Drive Integration Settings (Metadata/Link-Only — Zero Local Blobs)
 GCAL_CALENDAR_ID = os.getenv("GCAL_CALENDAR_ID", "primary").strip()
 GCAL_TIMEZONE = os.getenv("GCAL_TIMEZONE", "Asia/Dubai").strip()
+GCAL_WEBHOOK_URL = os.getenv("GCAL_WEBHOOK_URL", "").strip()
 GDRIVE_ROOT_FOLDER_ID = os.getenv("GDRIVE_ROOT_FOLDER_ID", "").strip()
 GDRIVE_ROOT_FOLDER_NAME = os.getenv("GDRIVE_ROOT_FOLDER_NAME", "800Retail Executive Assistant").strip()
+GDRIVE_WEBHOOK_URL = os.getenv("GDRIVE_WEBHOOK_URL", "").strip()
 GOOGLE_OAUTH_CREDENTIALS_FILE = os.getenv(
     "GOOGLE_OAUTH_CREDENTIALS_FILE", os.path.join(BASE_DIR, "google_credentials.json")
 ).strip()
@@ -72,6 +76,17 @@ def save_gemini_api_key(new_key: str) -> None:
     _save_keys_json(data)
 
 
+def get_personal_passcode() -> str:
+    data = _load_keys_json()
+    saved = str(data.get("PERSONAL_PASSCODE") or data.get("personal_passcode") or "").strip()
+    if saved:
+        return saved
+    env_p = os.getenv("PERSONAL_PASSCODE", "").strip()
+    if env_p:
+        return env_p
+    return PERSONAL_PASSCODE
+
+
 def get_whatsapp_config() -> dict:
     data = _load_keys_json()
     return {
@@ -97,10 +112,12 @@ def get_google_workspace_config() -> dict:
     return {
         "gcal_calendar_id": (data.get("GCAL_CALENDAR_ID") or GCAL_CALENDAR_ID or "primary").strip(),
         "gcal_timezone": (data.get("GCAL_TIMEZONE") or GCAL_TIMEZONE or "Asia/Dubai").strip(),
+        "gcal_webhook_url": (data.get("GCAL_WEBHOOK_URL") or GCAL_WEBHOOK_URL or "").strip(),
         "gdrive_root_folder_id": (data.get("GDRIVE_ROOT_FOLDER_ID") or GDRIVE_ROOT_FOLDER_ID or "").strip(),
         "gdrive_root_folder_name": (
             data.get("GDRIVE_ROOT_FOLDER_NAME") or GDRIVE_ROOT_FOLDER_NAME or "800Retail Executive Assistant"
         ).strip(),
+        "gdrive_webhook_url": (data.get("GDRIVE_WEBHOOK_URL") or GDRIVE_WEBHOOK_URL or "").strip(),
         "oauth_credentials_file": (
             data.get("GOOGLE_OAUTH_CREDENTIALS_FILE") or GOOGLE_OAUTH_CREDENTIALS_FILE
         ).strip(),

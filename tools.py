@@ -2,20 +2,21 @@
 """
 MODULE 3: tools.py — Fast Text-Only Domain Tools (Fuzzy Roster Guard, Pipeline/Project Mover, GPAC & Text MOM Parser)
 """
+import os
 import re
 import json
 import sqlite3
 import difflib
 from datetime import date
-from typing import Optional
+from typing import Optional, Union
 
 from config import (
     SALESPERSON, STAKEHOLDER_LAYERS, SALES_STAGES, PROJECT_PHASES,
     PARALLEL_STATUSES, GPAC_STAGE_PROBS, INTERNAL_TO_GPAC_STAGE,
     GPAC_ACTIVITY_TYPES, GPAC_COLLECTION_TYPES, GPAC_COLLECTION_STATUSES,
-    GPAC_MARKETING_TYPES, STAGE_SYNONYM_MAP, PHASE_SYNONYM_MAP,
-    DEPT_ALIAS_MAP, LAYER_KEYWORD_MAP, CLIENT_ALIASES,
-    STAKEHOLDER_ALIASES, TEAM_ROSTER
+    GPAC_MARKETING_TYPES, DRIVE_ATTACHMENT_CATEGORIES, STAGE_SYNONYM_MAP,
+    PHASE_SYNONYM_MAP, DEPT_ALIAS_MAP, LAYER_KEYWORD_MAP, CLIENT_ALIASES,
+    STAKEHOLDER_ALIASES, TEAM_ROSTER, get_google_workspace_config
 )
 from database import get_db, next_gpac_id, rebuild_fts_once
 
@@ -968,3 +969,661 @@ def query_records(
             sections.append("\n".join(t_lines))
 
     return "\n\n".join(sections) if sections else f"ℹ️ No matching records found for '{search_term or layer}'."
+
+
+# =====================================================================
+# SPRINT HELPERS: GPAC-LINKED MEETING MINUTES & GOOGLE DRIVE METADATA
+# =====================================================================
+def _extract_drive_id(url_or_id: Optional[str]) -> Optional[str]:
+    raw = (url_or_id or "").strip()
+    if not raw:
+        return None
+    for pat in (
+        r"/folders/([a-zA-Z0-9_-]{10,})",
+        r"/(?:file|document|spreadsheets|presentation|forms)/d/([a-zA-Z0-9_-]{10,})",
+        r"[?&]id=([a-zA-Z0-9_-]{10,})",
+    ):
+        m = re.search(pat, raw)
+        if m:
+            return m.group(1)
+    if not raw.startswith(("http://", "https://")) and re.fullmatch(r"[a-zA-Z0-9_-]{10,}", raw):
+        return raw
+    return None
+
+
+def _normalize_drive_category(category: Optional[str]) -> str:
+    clean = (category or "").strip()
+    if not clean:
+        return "General"
+    low = clean.lower()
+    for canon in DRIVE_ATTACHMENT_CATEGORIES:
+        if canon.lower() == low:
+            return canon
+    return "General"
+
+
+def _serialize_action_items(action_items: Optional[Union[list, str]]) -> str:
+    if action_items is None:
+        return "[]"
+    if isinstance(action_items, str):
+        raw = action_items.strip()
+        if not raw:
+            return "[]"
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return json.dumps(parsed, ensure_ascii=False)
+            return json.dumps([parsed], ensure_ascii=False)
+        except Exception:
+            return json.dumps([raw], ensure_ascii=False)
+    if isinstance(action_items, list):
+        return json.dumps(action_items, ensure_ascii=False)
+    return json.dumps([action_items], ensure_ascii=False)
+
+
+def _parse_action_items(raw_json: Optional[str]) -> list:
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        return parsed if isinstance(parsed, list) else [parsed]
+    except Exception:
+        return []
+
+
+def create_meeting_minutes(
+    client_name: str = "Unassigned",
+    summary_md: str = "",
+    decisions_md: str = "",
+    action_items: Optional[Union[list, str]] = None,
+    attendees: str = "",
+    meeting_date: Optional[str] = None,
+    gpac_activity_id: Optional[str] = None,
+    engagement_id: Optional[int] = None,
+    engagement_query: Optional[str] = None,
+    appointment_id: Optional[int] = None,
+    drive_doc_url: Optional[str] = None,
+    activity_type: str = "Client Meeting",
+    auto_create_activity: bool = True,
+) -> dict:
+    """
+    Create a meeting_minutes record linked to a valid existing or newly logged
+    gpac_activity_id (plus optional engagement_id and appointment_id).
+    """
+    eff_date = (meeting_date or "").strip() or None
+    eff_client = (client_name or "").strip() or "Unassigned"
+    eff_summary = (summary_md or "").strip()
+    eff_decisions = (decisions_md or "").strip()
+    eff_attendees = (attendees or "").strip()
+    eff_doc_url = (drive_doc_url or "").strip() or None
+    actions_json = _serialize_action_items(action_items)
+
+    with get_db() as conn:
+        resolved_appt_id = None
+        resolved_eng_id = None
+        opp_code = ""
+
+        if appointment_id is not None:
+            ap = conn.execute(
+                "SELECT id, appt_date, client_name, engagement_id FROM appointments WHERE id = ?",
+                (int(appointment_id),),
+            ).fetchone()
+            if ap:
+                resolved_appt_id = ap["id"]
+                if not eff_date and ap["appt_date"]:
+                    eff_date = ap["appt_date"]
+                if eff_client == "Unassigned" and ap["client_name"]:
+                    eff_client = ap["client_name"]
+                if engagement_id is None and ap["engagement_id"] is not None:
+                    resolved_eng_id = ap["engagement_id"]
+
+        if engagement_id is not None:
+            eng = conn.execute(
+                "SELECT id, code, client_name FROM engagements WHERE id = ?",
+                (int(engagement_id),),
+            ).fetchone()
+            if eng:
+                resolved_eng_id = eng["id"]
+                opp_code = eng["code"] or ""
+                if eff_client == "Unassigned" and eng["client_name"]:
+                    eff_client = eng["client_name"]
+        elif resolved_eng_id is not None:
+            eng = conn.execute(
+                "SELECT id, code, client_name FROM engagements WHERE id = ?",
+                (resolved_eng_id,),
+            ).fetchone()
+            if eng:
+                opp_code = eng["code"] or ""
+                if eff_client == "Unassigned" and eng["client_name"]:
+                    eff_client = eng["client_name"]
+        elif engagement_query and engagement_query.strip():
+            matches = find_matching_engagements(conn, engagement_query)
+            if len(matches) == 1 or (
+                matches and re.search(r"\bOP-M\d{3,5}\b", engagement_query, flags=re.IGNORECASE)
+            ):
+                resolved_eng_id = matches[0]["id"]
+                opp_code = matches[0]["code"] or ""
+                if eff_client == "Unassigned" and matches[0]["client_name"]:
+                    eff_client = matches[0]["client_name"]
+
+        resolved_act_id = None
+        activity_created = False
+        req_act_id = (gpac_activity_id or "").strip()
+        if req_act_id:
+            act_row = conn.execute(
+                "SELECT activity_id, log_date, client, opportunity_id FROM gpac_activities WHERE UPPER(activity_id) = UPPER(?)",
+                (req_act_id,),
+            ).fetchone()
+            if act_row:
+                resolved_act_id = act_row["activity_id"]
+                if not eff_date and act_row["log_date"]:
+                    eff_date = act_row["log_date"]
+                if eff_client == "Unassigned" and act_row["client"]:
+                    eff_client = act_row["client"]
+                if resolved_eng_id is None and act_row["opportunity_id"]:
+                    eng_from_act = conn.execute(
+                        "SELECT id, code FROM engagements WHERE UPPER(code) = UPPER(?)",
+                        (act_row["opportunity_id"],),
+                    ).fetchone()
+                    if eng_from_act:
+                        resolved_eng_id = eng_from_act["id"]
+                        opp_code = eng_from_act["code"] or ""
+
+        eff_date = eff_date or date.today().isoformat()
+        std_client = standardize_client_name(eff_client)
+
+        if not resolved_act_id and auto_create_activity:
+            resolved_act_id = next_gpac_id(conn, "ACT")
+            a_type = activity_type if activity_type in GPAC_ACTIVITY_TYPES else "Client Meeting"
+            purpose_snippet = (eff_summary or f"MOM logged for {std_client}")[:250]
+            conn.execute(
+                """
+                INSERT INTO gpac_activities (
+                    activity_id, log_date, salesperson, client, activity_type,
+                    purpose_result, opportunity_id, count, quality_score,
+                    next_action, next_action_date, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 100, '', '', ?)
+                """,
+                (
+                    resolved_act_id,
+                    eff_date,
+                    SALESPERSON,
+                    std_client,
+                    a_type,
+                    purpose_snippet,
+                    opp_code,
+                    eff_decisions[:250],
+                ),
+            )
+            activity_created = True
+
+        cur = conn.execute(
+            """
+            INSERT INTO meeting_minutes (
+                gpac_activity_id, engagement_id, appointment_id, meeting_date,
+                client_name, attendees, summary_md, decisions_md,
+                action_items_json, drive_doc_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                resolved_act_id,
+                resolved_eng_id,
+                resolved_appt_id,
+                eff_date,
+                std_client,
+                eff_attendees,
+                eff_summary,
+                eff_decisions,
+                actions_json,
+                eff_doc_url,
+            ),
+        )
+        row = conn.execute("SELECT * FROM meeting_minutes WHERE id = ?", (cur.lastrowid,)).fetchone()
+        result = dict(row)
+        result["action_items"] = _parse_action_items(result.get("action_items_json"))
+        result["activity_created"] = activity_created
+        result["engagement_code"] = opp_code or None
+        return result
+
+
+def get_meeting_minutes(
+    mom_id: Optional[int] = None,
+    gpac_activity_id: Optional[str] = None,
+    engagement_id: Optional[int] = None,
+    appointment_id: Optional[int] = None,
+    client_name: Optional[str] = None,
+    limit: int = 50,
+) -> list[dict]:
+    """
+    Retrieve meeting_minutes records filtered by MOM ID, GPAC activity ID,
+    engagement, appointment, or client name.
+    """
+    sql = """
+        SELECT m.*, e.code AS engagement_code, e.title AS engagement_title,
+               a.activity_type AS gpac_activity_type, a.log_date AS gpac_activity_date
+        FROM meeting_minutes m
+        LEFT JOIN engagements e ON m.engagement_id = e.id
+        LEFT JOIN gpac_activities a ON m.gpac_activity_id = a.activity_id
+        WHERE 1 = 1
+    """
+    params = []
+    if mom_id is not None:
+        sql += " AND m.id = ?"
+        params.append(int(mom_id))
+    if gpac_activity_id and gpac_activity_id.strip():
+        sql += " AND UPPER(m.gpac_activity_id) = UPPER(?)"
+        params.append(gpac_activity_id.strip())
+    if engagement_id is not None:
+        sql += " AND m.engagement_id = ?"
+        params.append(int(engagement_id))
+    if appointment_id is not None:
+        sql += " AND m.appointment_id = ?"
+        params.append(int(appointment_id))
+    if client_name and client_name.strip():
+        std_cli = standardize_client_name(client_name)
+        sql += " AND (LOWER(m.client_name) LIKE LOWER(?) OR LOWER(m.client_name) = LOWER(?))"
+        params.extend([f"%{client_name.strip()}%", std_cli])
+
+    safe_limit = max(1, min(int(limit or 50), 200))
+    sql += " ORDER BY m.meeting_date DESC, m.id DESC LIMIT ?"
+    params.append(safe_limit)
+
+    with get_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    results = []
+    for r in rows:
+        item = dict(r)
+        item["action_items"] = _parse_action_items(item.get("action_items_json"))
+        results.append(item)
+    return results
+
+
+def add_drive_attachment(
+    drive_url: str,
+    file_name: str,
+    category: str = "General",
+    drive_file_id: Optional[str] = None,
+    drive_folder_id: Optional[str] = None,
+    engagement_id: Optional[int] = None,
+    engagement_query: Optional[str] = None,
+    gpac_activity_id: Optional[str] = None,
+    mom_id: Optional[int] = None,
+    notes: str = "",
+) -> dict:
+    """
+    Store a Google Drive file/photo metadata link in drive_attachments
+    (strictly URL/ID metadata only — zero binary blobs stored in SQLite).
+    """
+    clean_url = (drive_url or "").strip()
+    clean_name = (file_name or "").strip()
+    if not clean_url:
+        raise ValueError("drive_url is required.")
+    if not clean_name:
+        raise ValueError("file_name is required.")
+
+    eff_file_id = (drive_file_id or "").strip() or _extract_drive_id(clean_url)
+    eff_folder_id = (drive_folder_id or "").strip() or None
+    eff_category = _normalize_drive_category(category)
+    eff_notes = (notes or "").strip()
+
+    with get_db() as conn:
+        resolved_mom_id = None
+        resolved_eng_id = None
+        resolved_act_id = None
+
+        if mom_id is not None:
+            mom_row = conn.execute(
+                "SELECT id, engagement_id, gpac_activity_id FROM meeting_minutes WHERE id = ?",
+                (int(mom_id),),
+            ).fetchone()
+            if mom_row:
+                resolved_mom_id = mom_row["id"]
+                if engagement_id is None and mom_row["engagement_id"] is not None:
+                    resolved_eng_id = mom_row["engagement_id"]
+                if not gpac_activity_id and mom_row["gpac_activity_id"]:
+                    resolved_act_id = mom_row["gpac_activity_id"]
+
+        if engagement_id is not None:
+            eng_row = conn.execute(
+                "SELECT id, drive_folder_id FROM engagements WHERE id = ?",
+                (int(engagement_id),),
+            ).fetchone()
+            if eng_row:
+                resolved_eng_id = eng_row["id"]
+                if not eff_folder_id and eng_row["drive_folder_id"]:
+                    eff_folder_id = eng_row["drive_folder_id"]
+        elif resolved_eng_id is not None:
+            eng_row = conn.execute(
+                "SELECT id, drive_folder_id FROM engagements WHERE id = ?",
+                (resolved_eng_id,),
+            ).fetchone()
+            if eng_row and not eff_folder_id and eng_row["drive_folder_id"]:
+                eff_folder_id = eng_row["drive_folder_id"]
+        elif engagement_query and engagement_query.strip():
+            matches = find_matching_engagements(conn, engagement_query)
+            if len(matches) == 1 or (
+                matches and re.search(r"\bOP-M\d{3,5}\b", engagement_query, flags=re.IGNORECASE)
+            ):
+                resolved_eng_id = matches[0]["id"]
+                if not eff_folder_id and matches[0]["drive_folder_id"]:
+                    eff_folder_id = matches[0]["drive_folder_id"]
+
+        req_act_id = (gpac_activity_id or "").strip()
+        if req_act_id:
+            act_row = conn.execute(
+                "SELECT activity_id FROM gpac_activities WHERE UPPER(activity_id) = UPPER(?)",
+                (req_act_id,),
+            ).fetchone()
+            if act_row:
+                resolved_act_id = act_row["activity_id"]
+
+        cur = conn.execute(
+            """
+            INSERT INTO drive_attachments (
+                drive_file_id, drive_folder_id, drive_url, file_name, category,
+                engagement_id, gpac_activity_id, mom_id, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eff_file_id,
+                eff_folder_id,
+                clean_url,
+                clean_name,
+                eff_category,
+                resolved_eng_id,
+                resolved_act_id,
+                resolved_mom_id,
+                eff_notes,
+            ),
+        )
+        row = conn.execute("SELECT * FROM drive_attachments WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+def list_drive_attachments(
+    engagement_id: Optional[int] = None,
+    gpac_activity_id: Optional[str] = None,
+    mom_id: Optional[int] = None,
+    category: Optional[str] = None,
+    limit: int = 100,
+) -> list[dict]:
+    """
+    List stored Google Drive metadata links filtered by engagement, GPAC activity,
+    meeting minutes ID, or category.
+    """
+    sql = """
+        SELECT d.*, e.code AS engagement_code, e.client_name AS engagement_client
+        FROM drive_attachments d
+        LEFT JOIN engagements e ON d.engagement_id = e.id
+        WHERE 1 = 1
+    """
+    params = []
+    if engagement_id is not None:
+        sql += " AND d.engagement_id = ?"
+        params.append(int(engagement_id))
+    if gpac_activity_id and gpac_activity_id.strip():
+        sql += " AND UPPER(d.gpac_activity_id) = UPPER(?)"
+        params.append(gpac_activity_id.strip())
+    if mom_id is not None:
+        sql += " AND d.mom_id = ?"
+        params.append(int(mom_id))
+    if category and category.strip():
+        sql += " AND LOWER(d.category) = LOWER(?)"
+        params.append(_normalize_drive_category(category))
+
+    safe_limit = max(1, min(int(limit or 100), 250))
+    sql += " ORDER BY d.created_at DESC, d.id DESC LIMIT ?"
+    params.append(safe_limit)
+
+    with get_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def format_project_drive_folder_name(
+    code: str,
+    client_name: str,
+    title: str = "",
+    domain: str = "ACTIVE_PROJECT",
+) -> dict:
+    """
+    Deterministically format the canonical 800Retail Google Drive folder name
+    and hierarchical path for an engagement.
+    """
+    def _clean_segment(val: str) -> str:
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", (val or "").strip())
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-_")
+        return cleaned
+
+    gcfg = get_google_workspace_config()
+    root_name = _clean_segment(gcfg.get("gdrive_root_folder_name") or "800Retail Executive Assistant")
+    bucket = "Active_Projects" if (domain or "").upper() == "ACTIVE_PROJECT" else "Sales_Pipeline"
+
+    seg_code = _clean_segment(code or "OP-UNASSIGNED").upper()
+    seg_client = _clean_segment(standardize_client_name(client_name))
+    seg_title = _clean_segment(title)
+    parts = [p for p in (seg_code, seg_client, seg_title if seg_title.lower() != "general project" else "") if p]
+    folder_name = " - ".join(parts)[:100].strip(" -")
+
+    return {
+        "root_folder_name": root_name,
+        "root_folder_id": gcfg.get("gdrive_root_folder_id") or None,
+        "bucket": bucket,
+        "folder_name": folder_name,
+        "folder_path": f"{root_name}/{bucket}/{folder_name}",
+    }
+
+
+def ensure_engagement_drive_folder(
+    engagement_id_or_query: Union[int, str],
+    drive_folder_id: Optional[str] = None,
+    drive_folder_url: Optional[str] = None,
+    create_remote: bool = False,
+    only_if_active: bool = False,
+) -> dict:
+    """
+    Format and/or persist a Google Drive folder ID & URL on an engagement.
+    Safely handles missing OAuth credentials or Drive webhook config without crashing.
+    """
+    with get_db() as conn:
+        if isinstance(engagement_id_or_query, int) and not isinstance(engagement_id_or_query, bool):
+            matches = conn.execute(
+                "SELECT * FROM engagements WHERE id = ?", (engagement_id_or_query,)
+            ).fetchall()
+        else:
+            matches = find_matching_engagements(conn, str(engagement_id_or_query or ""))
+
+        if not matches:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "engagement_id": None,
+                "code": None,
+                "domain": None,
+                "folder_name": None,
+                "folder_path": None,
+                "drive_folder_id": None,
+                "drive_folder_url": None,
+                "message": f"Engagement matching '{engagement_id_or_query}' not found.",
+            }
+
+        if (
+            len(matches) > 1
+            and not isinstance(engagement_id_or_query, int)
+            and not re.search(r"\bOP-M\d{3,5}\b", str(engagement_id_or_query), flags=re.IGNORECASE)
+        ):
+            opts = ", ".join([f"{m['code']} ({m['client_name']} - {m['title']})" for m in matches])
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "engagement_id": None,
+                "code": None,
+                "domain": None,
+                "folder_name": None,
+                "folder_path": None,
+                "drive_folder_id": None,
+                "drive_folder_url": None,
+                "message": f"Multiple engagements matched '{engagement_id_or_query}': {opts}.",
+            }
+
+        eng = matches[0]
+        fmt = format_project_drive_folder_name(
+            eng["code"], eng["client_name"], eng["title"], eng["domain"]
+        )
+        gcfg = get_google_workspace_config()
+
+        in_url = (drive_folder_url or "").strip() or None
+        in_id = (drive_folder_id or "").strip() or _extract_drive_id(in_url)
+        if in_id and not in_url:
+            in_url = f"https://drive.google.com/drive/folders/{in_id}"
+
+        base_resp = {
+            "ok": True,
+            "engagement_id": eng["id"],
+            "code": eng["code"],
+            "domain": eng["domain"],
+            "folder_name": fmt["folder_name"],
+            "folder_path": fmt["folder_path"],
+            "root_folder_id": fmt["root_folder_id"],
+            "drive_folder_id": eng["drive_folder_id"] or None,
+            "drive_folder_url": eng["drive_folder_url"] or None,
+        }
+
+        if in_id or in_url:
+            old_id = eng["drive_folder_id"] or ""
+            conn.execute(
+                """
+                UPDATE engagements
+                SET drive_folder_id = COALESCE(?, drive_folder_id),
+                    drive_folder_url = COALESCE(?, drive_folder_url),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (in_id, in_url, eng["id"]),
+            )
+            if in_id and in_id != old_id:
+                conn.execute(
+                    """
+                    INSERT INTO engagement_history (
+                        engagement_id, code, agent_name, field_changed, old_value, new_value, note
+                    ) VALUES (?, ?, 'DriveFolderHelper', 'drive_folder_id', ?, ?, ?)
+                    """,
+                    (eng["id"], eng["code"], old_id or "None", in_id, fmt["folder_path"]),
+                )
+            base_resp.update({
+                "status": "linked",
+                "drive_folder_id": in_id or eng["drive_folder_id"],
+                "drive_folder_url": in_url or eng["drive_folder_url"],
+                "message": f"Linked Google Drive folder for {eng['code']}.",
+            })
+            return base_resp
+
+        if eng["drive_folder_id"] or eng["drive_folder_url"]:
+            eff_id = eng["drive_folder_id"] or _extract_drive_id(eng["drive_folder_url"])
+            eff_url = eng["drive_folder_url"] or (
+                f"https://drive.google.com/drive/folders/{eff_id}" if eff_id else None
+            )
+            if eff_id != eng["drive_folder_id"] or eff_url != eng["drive_folder_url"]:
+                conn.execute(
+                    "UPDATE engagements SET drive_folder_id = ?, drive_folder_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (eff_id, eff_url, eng["id"]),
+                )
+            base_resp.update({
+                "status": "existing",
+                "drive_folder_id": eff_id,
+                "drive_folder_url": eff_url,
+                "message": f"Existing Google Drive folder found for {eng['code']}.",
+            })
+            return base_resp
+
+        if only_if_active and eng["domain"] != "ACTIVE_PROJECT":
+            base_resp.update({
+                "status": "skipped_not_active",
+                "message": f"{eng['code']} is in {eng['domain']} (Drive folder provisioned when ACTIVE_PROJECT).",
+            })
+            return base_resp
+
+        if not create_remote:
+            base_resp.update({
+                "status": "formatted_only",
+                "message": f"Prepared Drive folder path for {eng['code']} (not yet provisioned remotely).",
+            })
+            return base_resp
+
+        webhook_url = os.getenv("GDRIVE_WEBHOOK_URL", "").strip()
+        token_path = gcfg.get("oauth_token_file") or ""
+        creds_path = gcfg.get("oauth_credentials_file") or ""
+        has_oauth_files = bool(
+            (token_path and os.path.exists(token_path))
+            or (creds_path and os.path.exists(creds_path))
+        )
+
+        if not webhook_url and not has_oauth_files:
+            base_resp.update({
+                "status": "pending_credentials",
+                "message": (
+                    f"Formatted Drive path '{fmt['folder_path']}' for {eng['code']}, "
+                    "but no Google Drive webhook or OAuth credentials are configured yet."
+                ),
+            })
+            return base_resp
+
+        if webhook_url:
+            try:
+                import urllib.request
+
+                payload = json.dumps({
+                    "action": "ensure_project_folder",
+                    "code": eng["code"],
+                    "client_name": eng["client_name"],
+                    "title": eng["title"],
+                    "domain": eng["domain"],
+                    "folder_name": fmt["folder_name"],
+                    "folder_path": fmt["folder_path"],
+                    "root_folder_id": fmt["root_folder_id"],
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    webhook_url,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    body = json.loads(resp.read().decode("utf-8") or "{}")
+                r_url = (body.get("drive_folder_url") or body.get("folder_url") or "").strip() or None
+                r_id = (body.get("drive_folder_id") or body.get("folder_id") or "").strip() or _extract_drive_id(r_url)
+                if r_id and not r_url:
+                    r_url = f"https://drive.google.com/drive/folders/{r_id}"
+                if r_id or r_url:
+                    conn.execute(
+                        "UPDATE engagements SET drive_folder_id = ?, drive_folder_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (r_id, r_url, eng["id"]),
+                    )
+                    base_resp.update({
+                        "status": "created_remote",
+                        "drive_folder_id": r_id,
+                        "drive_folder_url": r_url,
+                        "message": f"Provisioned Google Drive folder for {eng['code']} via webhook.",
+                    })
+                    return base_resp
+                base_resp.update({
+                    "status": "remote_unavailable",
+                    "message": f"Drive webhook returned no folder ID/URL; formatted path retained for {eng['code']}.",
+                })
+                return base_resp
+            except Exception as exc:
+                base_resp.update({
+                    "status": "remote_unavailable",
+                    "message": f"Drive webhook unavailable ({exc}); formatted path retained for {eng['code']}.",
+                })
+                return base_resp
+
+        base_resp.update({
+            "status": "pending_oauth_client",
+            "message": (
+                f"OAuth credentials detected for {eng['code']}; pass drive_folder_id/drive_folder_url "
+                "or configure GDRIVE_WEBHOOK_URL to provision automatically."
+            ),
+        })
+        return base_resp

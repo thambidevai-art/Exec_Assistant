@@ -5,11 +5,13 @@ Bound strictly to Port 8002 | Text-Only Lean Architecture (<50 MB RAM) | PRG Dou
 """
 import os
 import io
+import re
 import csv
 import time
 import json
 import html
 import hmac
+import hashlib
 import urllib.parse
 import subprocess
 from datetime import date
@@ -20,9 +22,11 @@ from fastapi import FastAPI, Request, Form, HTTPException, status
 from fastapi.responses import HTMLResponse, Response, JSONResponse, RedirectResponse
 
 from config import (
-    APP_PORT, SALESPERSON,
+    APP_PORT, SALESPERSON, PERSONAL_COOKIE_NAME,
     STAKEHOLDER_LAYERS, SALES_STAGES, PROJECT_PHASES,
-    PARALLEL_STATUSES, GPAC_ACTIVITY_TYPES, get_gemini_api_key, save_gemini_api_key
+    PARALLEL_STATUSES, GPAC_ACTIVITY_TYPES, NOTE_CATEGORIES,
+    DRIVE_ATTACHMENT_CATEGORIES, get_gemini_api_key, save_gemini_api_key,
+    get_personal_passcode
 )
 from database import get_db, init_db
 from tools import (
@@ -31,9 +35,15 @@ from tools import (
     audit_project_portfolio, purge_ghost_stakeholders,
     add_item, update_item_status, log_gpac_entry,
     schedule_appointment, postpone_appointment,
-    conclude_appointment_with_mom, format_shareable_mom, generate_ics_invite
+    conclude_appointment_with_mom, format_shareable_mom, generate_ics_invite,
+    create_meeting_minutes, get_meeting_minutes,
+    add_drive_attachment, list_drive_attachments, ensure_engagement_drive_folder
 )
-from agent_engine import get_db_counts, get_gpac_weekly_stats, run_conversable_agent
+from agent_engine import (
+    get_db_counts, get_gpac_weekly_stats, run_conversable_agent,
+    push_to_google_calendar, _sync_appointment_to_gcal, _sync_item_to_gcal,
+    save_note_or_idea
+)
 
 # HARD-LOCKED ACCESS CONTROL: Ignores stale environment variables and invalidates old cookies
 ACCESS_TOKEN = "2321-thambi-0311"
@@ -126,6 +136,30 @@ def attach_auth_cookie(resp: Response) -> Response:
     return resp
 
 
+def _personal_cookie_token() -> str:
+    passcode = get_personal_passcode()
+    return hmac.new(
+        ACCESS_TOKEN.encode("utf-8"),
+        f"personal:{passcode}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def is_personal_unlocked(request: Request) -> bool:
+    cookie_val = request.cookies.get(PERSONAL_COOKIE_NAME, "").strip()
+    if not cookie_val:
+        return False
+    return hmac.compare_digest(cookie_val, _personal_cookie_token())
+
+
+def require_personal_unlocked(request: Request) -> None:
+    if not is_personal_unlocked(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Personal vault is locked. Unlock with PERSONAL_PASSCODE first."
+        )
+
+
 def redirect_to_tab(tab: str, msg: str = "", extra_query: str = "") -> Response:
     """PRG (Post/Redirect/Get) helper: prevents duplicate submissions on mobile pull-to-refresh or F5."""
     if msg:
@@ -152,6 +186,7 @@ async def strict_auth_gate_middleware(request: Request, call_next):
             )
             resp.delete_cookie(COOKIE_NAME, path="/")
             resp.delete_cookie("exec_auth_token", path="/")
+            resp.delete_cookie(PERSONAL_COOKIE_NAME, path="/")
             return resp
 
     # Block any unauthenticated GET request across the entire application
@@ -159,6 +194,7 @@ async def strict_auth_gate_middleware(request: Request, call_next):
         resp = HTMLResponse(LOGIN_HTML, status_code=status.HTTP_401_UNAUTHORIZED)
         resp.delete_cookie(COOKIE_NAME, path="/")
         resp.delete_cookie("exec_auth_token", path="/")
+        resp.delete_cookie(PERSONAL_COOKIE_NAME, path="/")
         return resp
 
     return await call_next(request)
@@ -182,6 +218,35 @@ def logout_session():
     resp = HTMLResponse(LOGIN_HTML, status_code=status.HTTP_200_OK)
     resp.delete_cookie(COOKIE_NAME, path="/")
     resp.delete_cookie("exec_auth_token", path="/")
+    resp.delete_cookie(PERSONAL_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/api/personal-unlock")
+def handle_personal_unlock(request: Request, passcode: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    expected = get_personal_passcode()
+    if not passcode.strip() or not hmac.compare_digest(passcode.strip(), expected):
+        resp = redirect_to_tab("personal", "❌ Invalid Personal Passcode. Vault remains locked.")
+        resp.delete_cookie(PERSONAL_COOKIE_NAME, path="/")
+        return resp
+    resp = redirect_to_tab("personal", "🔓 Personal Vault unlocked.")
+    resp.set_cookie(
+        key=PERSONAL_COOKIE_NAME,
+        value=_personal_cookie_token(),
+        max_age=4 * 3600,
+        path="/",
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
+
+
+@app.post("/api/personal-lock")
+def handle_personal_lock(request: Request, token: str = Form("")):
+    require_auth(request, form_token=token)
+    resp = redirect_to_tab("personal", "🔒 Personal Vault locked.")
+    resp.delete_cookie(PERSONAL_COOKIE_NAME, path="/")
     return resp
 
 
@@ -222,6 +287,73 @@ def generate_morning_stakeholder_reminders() -> list[dict]:
             "wa_link": wa_link,
         })
     return cards
+
+
+def generate_executive_agenda(target_date: Optional[str] = None) -> str:
+    """
+    Generates a shareable Executive Agenda for business operations.
+    STRICT ISOLATION: Excludes is_personal = 1 items and personal notes/ideas.
+    """
+    dt = (target_date or "").strip() or date.today().isoformat()
+    with get_db() as conn:
+        appts = conn.execute("""
+            SELECT id, appt_date, appt_time, appt_type, client_name, title, status, gcal_sync_status
+            FROM appointments
+            WHERE status IN ('Scheduled', 'Postponed') AND appt_date >= ?
+            ORDER BY appt_date ASC, appt_time ASC LIMIT 20
+        """, (dt,)).fetchall()
+        tasks = conn.execute("""
+            SELECT i.id, i.tag, i.content, i.due_date, i.target_layer,
+                   COALESCE(s.name, 'Mohammed') AS stk_name, e.code AS eng_code, e.client_name
+            FROM items i
+            LEFT JOIN stakeholders s ON i.stakeholder_id = s.id
+            LEFT JOIN engagements e ON i.engagement_id = e.id
+            WHERE i.is_personal = 0 AND i.status = 'Pending'
+            ORDER BY COALESCE(i.due_date, '9999-12-31') ASC, i.id DESC LIMIT 40
+        """).fetchall()
+        work_notes = conn.execute("""
+            SELECT n.id, n.category, n.title, n.domain, e.code AS eng_code
+            FROM notes_ideas n
+            LEFT JOIN engagements e ON n.engagement_id = e.id
+            WHERE n.is_personal = 0
+            ORDER BY n.updated_at DESC, n.id DESC LIMIT 10
+        """).fetchall()
+
+    lines = [
+        "============================================================",
+        f"800RETAIL EXECUTIVE AGENDA ({dt}) — BUSINESS ONLY",
+        "============================================================",
+        "",
+        f"UPCOMING APPOINTMENTS ({len(appts)}):",
+    ]
+    if appts:
+        for a in appts:
+            sync_tag = f" [GCal: {a['gcal_sync_status']}]" if a["gcal_sync_status"] else ""
+            lines.append(f"  - CAL-#{a['id']} | {a['appt_date']} {a['appt_time']} | {a['client_name']} — {a['title']} ({a['appt_type']}){sync_tag}")
+    else:
+        lines.append("  - None scheduled.")
+
+    lines.append("")
+    lines.append(f"OPEN BUSINESS TASKS & DISCUSSIONS ({len(tasks)}):")
+    if tasks:
+        for t in tasks:
+            proj_tag = f"[{t['eng_code']} {t['client_name']}] " if t["eng_code"] else ""
+            due_tag = f" (Due: {t['due_date']})" if t["due_date"] else ""
+            lines.append(f"  - #{t['id']} [{t['tag']}] @{t['stk_name']} [{t['target_layer'] or 'Management'}] {proj_tag}{t['content']}{due_tag}")
+    else:
+        lines.append("  - No pending business tasks.")
+
+    lines.append("")
+    lines.append(f"RECENT WORK NOTES & IDEAS ({len(work_notes)}):")
+    if work_notes:
+        for n in work_notes:
+            proj_tag = f"[{n['eng_code']}] " if n["eng_code"] else ""
+            lines.append(f"  - NOTE-#{n['id']} ({n['category']}) {proj_tag}{n['title']}")
+    else:
+        lines.append("  - None.")
+
+    lines.append("============================================================")
+    return "\n".join(lines)
 
 
 def generate_eod_bundle(target_date: Optional[str] = None) -> dict:
@@ -314,9 +446,11 @@ async def ajax_item_toggle(request: Request):
     data = await request.json()
     item_id = int(data.get("item_id", 0))
     with get_db() as conn:
-        row = conn.execute("SELECT status FROM items WHERE id = ?", (item_id,)).fetchone()
+        row = conn.execute("SELECT status, is_personal FROM items WHERE id = ?", (item_id,)).fetchone()
         if not row:
             return JSONResponse({"ok": False}, status_code=404)
+        if int(row["is_personal"] or 0) == 1:
+            require_personal_unlocked(request)
         next_status = "Completed" if row["status"] == "Pending" else "Pending"
     msg = update_item_status(item_id, new_status=next_status)
     return JSONResponse({"ok": True, "item_id": item_id, "new_status": next_status, "message": msg})
@@ -344,6 +478,9 @@ def handle_item_edit(
 ):
     require_auth(request, form_token=token)
     msg = update_item_status(item_id=item_id, new_status=None, new_content=content.strip(), new_due_date=due_date.strip(), new_stakeholder_name=stakeholder_name.strip() or None)
+    if due_date.strip():
+        sync = _sync_item_to_gcal(item_id)
+        msg += f" | GCal: {sync['status']}"
     q_extra = f"stakeholder_q={urllib.parse.quote(stakeholder_q)}&project_q={urllib.parse.quote(project_q)}&layer_q={urllib.parse.quote(layer_q)}"
     return redirect_to_tab(tab, msg, extra_query=q_extra)
 
@@ -360,6 +497,9 @@ def handle_item_delete(
 ):
     require_auth(request, form_token=token)
     with get_db() as conn:
+        row = conn.execute("SELECT is_personal FROM items WHERE id = ?", (item_id,)).fetchone()
+        if row and int(row["is_personal"] or 0) == 1:
+            require_personal_unlocked(request)
         conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
     q_extra = f"stakeholder_q={urllib.parse.quote(stakeholder_q)}&project_q={urllib.parse.quote(project_q)}&layer_q={urllib.parse.quote(layer_q)}"
     return redirect_to_tab(tab, f"🗑️ Deleted Item #{item_id}.", extra_query=q_extra)
@@ -368,7 +508,13 @@ def handle_item_delete(
 @app.post("/api/personal-add")
 def handle_personal_add(request: Request, content: str = Form(...), due_date: str = Form(""), token: str = Form("")):
     require_auth(request, form_token=token)
+    require_personal_unlocked(request)
     msg = add_item(content=content, tag="Todo/Task", is_personal=True, due_date=due_date or None)
+    if due_date.strip():
+        m_tid = re.search(r"#(\d+)", msg)
+        if m_tid:
+            sync = _sync_item_to_gcal(int(m_tid.group(1)))
+            msg += f" | GCal: {sync['status']}"
     return redirect_to_tab("personal", msg)
 
 
@@ -443,6 +589,9 @@ def handle_pipeline_mobilize(request: Request, code: str = Form(...), token: str
         target_domain="ACTIVE_PROJECT",
         project_phase="Pre-Production (Tech & Samples)"
     )
+    f_info = ensure_engagement_drive_folder(code, only_if_active=True, create_remote=False)
+    if f_info.get("ok") and f_info.get("folder_path"):
+        msg += f"\n📁 Drive Folder [{f_info['status']}]: {f_info['folder_path']}"
     return redirect_to_tab("projects", msg)
 
 
@@ -473,6 +622,10 @@ def handle_pipeline_upsert(request: Request, code: str = Form("AUTO"), client_na
 def handle_calendar_book(request: Request, title: str = Form(...), appt_date: str = Form(...), appt_time: str = Form("10:00"), appt_type: str = Form("Client Meeting"), client_name: str = Form(""), engagement_code: str = Form(""), location: str = Form(""), token: str = Form("")):
     require_auth(request, form_token=token)
     msg = schedule_appointment(title=title, appt_date=appt_date, appt_time=appt_time, appt_type=appt_type, client_name=client_name or None, engagement_code=engagement_code or None, location=location or None)
+    m_cal = re.search(r"CAL-#(\d+)", msg)
+    if m_cal:
+        sync = _sync_appointment_to_gcal(int(m_cal.group(1)))
+        msg += f" | GCal: {sync['status']}"
     return redirect_to_tab("calendar", msg)
 
 
@@ -480,7 +633,37 @@ def handle_calendar_book(request: Request, title: str = Form(...), appt_date: st
 def handle_calendar_postpone(request: Request, appt_id: int = Form(...), new_date: str = Form(...), new_time: str = Form("10:00"), reason: str = Form(""), token: str = Form("")):
     require_auth(request, form_token=token)
     msg = postpone_appointment(appt_id=appt_id, new_date=new_date, new_time=new_time, reason=reason or None)
+    sync = _sync_appointment_to_gcal(appt_id)
+    msg += f" | GCal: {sync['status']}"
     return redirect_to_tab("calendar", msg)
+
+
+@app.post("/api/calendar-sync-gcal")
+def handle_calendar_sync_gcal(
+    request: Request,
+    appt_id: Optional[int] = Form(None),
+    item_id: Optional[int] = Form(None),
+    return_tab: str = Form("calendar"),
+    project_q: str = Form(""),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    if appt_id is not None:
+        sync = _sync_appointment_to_gcal(int(appt_id))
+        ev_part = f" (Event ID: {sync['event_id']})" if sync.get("event_id") else ""
+        msg = f"📅 GCal Sync CAL-#{appt_id}: **{sync['status']}**{ev_part} — {sync.get('message', '')}"
+    elif item_id is not None:
+        with get_db() as conn:
+            row = conn.execute("SELECT is_personal FROM items WHERE id = ?", (int(item_id),)).fetchone()
+            if row and int(row["is_personal"] or 0) == 1:
+                require_personal_unlocked(request)
+        sync = _sync_item_to_gcal(int(item_id))
+        ev_part = f" (Event ID: {sync['event_id']})" if sync.get("event_id") else ""
+        msg = f"📅 GCal Sync Task #{item_id}: **{sync['status']}**{ev_part} — {sync.get('message', '')}"
+    else:
+        msg = "⚠️ Specify an appointment or scheduled task to sync."
+    q_extra = f"project_q={urllib.parse.quote(project_q)}" if project_q else ""
+    return redirect_to_tab(return_tab, msg, extra_query=q_extra)
 
 
 @app.post("/api/calendar-conclude")
@@ -497,7 +680,185 @@ def handle_calendar_conclude(
         mom_input=mom_input,
         auto_allocate_tasks=bool(auto_tasks)
     )
+    m_act = re.search(r"\b(ACT-\d{2,5})\b", msg)
+    if m_act:
+        mom_rec = create_meeting_minutes(
+            summary_md=mom_input.strip() or f"Concluded CAL-#{appt_id}",
+            gpac_activity_id=m_act.group(1),
+            appointment_id=appt_id,
+            auto_create_activity=False,
+        )
+        msg += f"\n📝 Linked structured **MOM-#{mom_rec['id']}** -> **{mom_rec['gpac_activity_id']}**."
     return redirect_to_tab("calendar", msg, extra_query=f"view_mom_id={appt_id}")
+
+
+@app.post("/api/mom-create")
+def handle_mom_create(
+    request: Request,
+    client_name: str = Form("Unassigned"),
+    summary_md: str = Form(...),
+    decisions_md: str = Form(""),
+    action_items: str = Form(""),
+    attendees: str = Form(""),
+    meeting_date: str = Form(""),
+    gpac_activity_id: str = Form(""),
+    engagement_code: str = Form(""),
+    appointment_id: Optional[int] = Form(None),
+    drive_doc_url: str = Form(""),
+    activity_type: str = Form("Client Meeting"),
+    return_tab: str = Form("calendar"),
+    project_q: str = Form(""),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    parsed_actions = [ln.strip(" -•*") for ln in re.split(r"[\r\n;]+", action_items or "") if ln.strip(" -•*")]
+    mom = create_meeting_minutes(
+        client_name=client_name or "Unassigned",
+        summary_md=summary_md,
+        decisions_md=decisions_md,
+        action_items=parsed_actions,
+        attendees=attendees,
+        meeting_date=meeting_date or None,
+        gpac_activity_id=gpac_activity_id or None,
+        engagement_query=engagement_code or project_q or None,
+        appointment_id=appointment_id,
+        drive_doc_url=drive_doc_url or None,
+        activity_type=activity_type or "Client Meeting",
+        auto_create_activity=True,
+    )
+    if drive_doc_url.strip():
+        add_drive_attachment(
+            drive_url=drive_doc_url.strip(),
+            file_name=f"MOM-{mom['id']}_{mom['client_name']}.gdoc",
+            category="MOM",
+            engagement_id=mom["engagement_id"],
+            gpac_activity_id=mom["gpac_activity_id"],
+            mom_id=mom["id"],
+            notes="Linked from MOM form",
+        )
+    act_lbl = "auto-logged" if mom.get("activity_created") else "linked"
+    msg = f"📝 Saved **MOM-#{mom['id']}** ({act_lbl} **{mom['gpac_activity_id']}**) for **{mom['client_name']}**."
+    q_extra = f"project_q={urllib.parse.quote(project_q)}" if project_q else ""
+    return redirect_to_tab(return_tab, msg, extra_query=q_extra)
+
+
+@app.post("/api/drive-attach")
+def handle_drive_attach(
+    request: Request,
+    drive_url: str = Form(...),
+    file_name: str = Form(...),
+    category: str = Form("General"),
+    drive_file_id: str = Form(""),
+    drive_folder_id: str = Form(""),
+    engagement_code: str = Form(""),
+    gpac_activity_id: str = Form(""),
+    mom_id: Optional[int] = Form(None),
+    notes: str = Form(""),
+    return_tab: str = Form("projects"),
+    project_q: str = Form(""),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    try:
+        att = add_drive_attachment(
+            drive_url=drive_url,
+            file_name=file_name,
+            category=category,
+            drive_file_id=drive_file_id or None,
+            drive_folder_id=drive_folder_id or None,
+            engagement_query=engagement_code or project_q or None,
+            gpac_activity_id=gpac_activity_id or None,
+            mom_id=mom_id,
+            notes=notes,
+        )
+        msg = f"📎 Linked Drive metadata **DRV-#{att['id']}** ({att['category']}): **{att['file_name']}** (ID: {att['drive_file_id'] or 'URL-only'})."
+    except ValueError as exc:
+        msg = f"⚠️ Could not attach Drive link: {exc}"
+    q_extra = f"project_q={urllib.parse.quote(project_q)}" if project_q else ""
+    return redirect_to_tab(return_tab, msg, extra_query=q_extra)
+
+
+@app.post("/api/project-drive-folder")
+def handle_project_drive_folder(
+    request: Request,
+    code: str = Form(...),
+    drive_folder_url: str = Form(""),
+    drive_folder_id: str = Form(""),
+    create_remote: Optional[int] = Form(0),
+    return_tab: str = Form("projects"),
+    project_q: str = Form(""),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    res = ensure_engagement_drive_folder(
+        code,
+        drive_folder_id=drive_folder_id or None,
+        drive_folder_url=drive_folder_url or None,
+        create_remote=bool(create_remote),
+    )
+    if res.get("ok"):
+        msg = f"📁 [{res['code']}] Drive Folder [{res['status']}]: {res['folder_path']} — {res.get('message', '')}"
+    else:
+        msg = f"⚠️ Drive Folder: {res.get('message', 'Unable to update folder.')}"
+    q_extra = f"project_q={urllib.parse.quote(project_q)}" if project_q else ""
+    return redirect_to_tab(return_tab, msg, extra_query=q_extra)
+
+
+@app.post("/api/note-add")
+def handle_note_add(
+    request: Request,
+    title: str = Form(...),
+    body_md: str = Form(""),
+    category: str = Form("Note"),
+    tags: str = Form(""),
+    engagement_code: str = Form(""),
+    is_personal: Optional[int] = Form(0),
+    return_tab: str = Form("notes"),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    personal_flag = bool(is_personal)
+    if personal_flag:
+        require_personal_unlocked(request)
+    saved = save_note_or_idea(
+        title=title,
+        body_md=body_md or title,
+        is_personal=personal_flag,
+        category=category,
+        tags=tags,
+        engagement_query=None if personal_flag else (engagement_code or None),
+        raw_text=f"{title}: {body_md}".strip(": "),
+    )
+    dest_tab = "personal" if personal_flag else return_tab
+    scope_lbl = "Personal (Isolated)" if personal_flag else saved["domain"]
+    return redirect_to_tab(dest_tab, f"💡 Saved **{saved['category']} NOTE-#{saved['id']}** [{scope_lbl}]: {saved['title']}")
+
+
+@app.post("/api/note-delete")
+def handle_note_delete(
+    request: Request,
+    note_id: int = Form(...),
+    return_tab: str = Form("notes"),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    with get_db() as conn:
+        row = conn.execute("SELECT is_personal FROM notes_ideas WHERE id = ?", (note_id,)).fetchone()
+        if row and int(row["is_personal"] or 0) == 1:
+            require_personal_unlocked(request)
+        conn.execute("DELETE FROM notes_ideas WHERE id = ?", (note_id,))
+    return redirect_to_tab(return_tab, f"🗑️ Deleted NOTE-#{note_id}.")
+
+
+@app.get("/api/export-agenda")
+def export_agenda_file(request: Request, target_date: str = ""):
+    require_auth(request)
+    dt = target_date.strip() or date.today().isoformat()
+    return Response(
+        content=generate_executive_agenda(dt),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=800Retail_Agenda_{dt}.txt"},
+    )
 
 
 @app.get("/api/export-mom")
@@ -562,7 +923,8 @@ def index(
         stakeholder_q=stakeholder_q,
         project_q=project_q,
         layer_q=layer_q,
-        free_q=free_q
+        free_q=free_q,
+        personal_unlocked=is_personal_unlocked(request),
     ))
 
 
@@ -577,7 +939,8 @@ def render_dashboard(
     stakeholder_q: str = "",
     project_q: str = "",
     layer_q: str = "",
-    free_q: str = ""
+    free_q: str = "",
+    personal_unlocked: bool = False,
 ) -> HTMLResponse:
     tok = ACCESS_TOKEN
     counts = get_db_counts()
@@ -801,15 +1164,85 @@ def render_dashboard(
             if project_q:
                 p_match = conn.execute("SELECT * FROM engagements WHERE UPPER(code) = UPPER(?)", (project_q.strip(),)).fetchone()
                 if p_match:
+                    p_code_esc = html.escape(p_match["code"])
+                    p_folder_btn = (
+                        f"<a href='{html.escape(p_match['drive_folder_url'])}' target='_blank' rel='noopener' class='pill active'>📁 Open Drive Folder</a>"
+                        if p_match["drive_folder_url"] else
+                        f"<form method='POST' action='/api/project-drive-folder' style='display:inline;margin:0;'>"
+                        f"<input type='hidden' name='token' value='{tok}'><input type='hidden' name='code' value='{p_code_esc}'>"
+                        f"<input type='hidden' name='return_tab' value='retrieval'><input type='hidden' name='project_q' value='{p_code_esc}'>"
+                        f"<button type='submit' class='btn-sm'>📁 Ensure Drive Folder</button></form>"
+                    )
+                    p_moms = get_meeting_minutes(engagement_id=p_match["id"], limit=6)
+                    p_atts = list_drive_attachments(engagement_id=p_match["id"], limit=8)
+                    p_moms_li = "".join([
+                        f"<div style='font-size:.79rem;padding:.28rem 0;border-bottom:1px solid #353E2C;'>"
+                        f"<b>MOM-#{m['id']}</b> <span class='badge'>{html.escape(m.get('gpac_activity_id') or 'No ACT')}</span> "
+                        f"({html.escape(m.get('meeting_date') or '')}): {html.escape((m.get('summary_md') or '')[:140])}"
+                        f"{(' — <a href=\"' + html.escape(m['drive_doc_url']) + '\" target=\"_blank\" style=\"color:#D4B483;\">📄 Doc</a>') if m.get('drive_doc_url') else ''}"
+                        f"</div>"
+                        for m in p_moms
+                    ]) or "<div style='font-size:.78rem;color:#9BA482;'>No linked MOMs yet.</div>"
+                    p_atts_li = "".join([
+                        f"<div style='font-size:.79rem;padding:.28rem 0;border-bottom:1px solid #353E2C;'>"
+                        f"<span class='badge'>{html.escape(a.get('category') or 'General')}</span> "
+                        f"<a href='{html.escape(a['drive_url'])}' target='_blank' rel='noopener' style='color:#D4B483;font-weight:600;'>📎 {html.escape(a['file_name'])}</a>"
+                        f"{(' <small style=\"color:#9BA482;\">[' + html.escape(a['gpac_activity_id']) + ']</small>') if a.get('gpac_activity_id') else ''}"
+                        f"</div>"
+                        for a in p_atts
+                    ]) or "<div style='font-size:.78rem;color:#9BA482;'>No Drive links attached yet.</div>"
+                    drv_cat_opts_360 = "".join([f"<option value='{html.escape(c)}'>{html.escape(c)}</option>" for c in DRIVE_ATTACHMENT_CATEGORIES])
+
                     proj_context_strip = f"""
-                    <div style="margin-top:.65rem;padding:.65rem .85rem;background:#232A1E;border:1px solid #936338;border-radius:8px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
-                      <div>
-                        <strong style="color:#D4B483;font-size:.95rem;">🏗️ {html.escape(p_match['code'])} — {html.escape(p_match['client_name'])} ({html.escape(p_match['title'])})</strong><br>
-                        <small style="color:#C2C5B2;">Domain: <b>{p_match['domain']}</b> | Stage: <b>{p_match['sales_stage']}</b> [GPAC: {p_match['gpac_stage']}] | Phase: <b>{p_match['project_phase'] or 'Pipeline'}</b></small>
+                    <div style="margin-top:.65rem;padding:.75rem .9rem;background:#232A1E;border:1px solid #936338;border-radius:8px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
+                        <div>
+                          <strong style="color:#D4B483;font-size:.95rem;">🏗️ {p_code_esc} — {html.escape(p_match['client_name'])} ({html.escape(p_match['title'])})</strong><br>
+                          <small style="color:#C2C5B2;">Domain: <b>{p_match['domain']}</b> | Stage: <b>{p_match['sales_stage']}</b> [GPAC: {p_match['gpac_stage']}] | Phase: <b>{p_match['project_phase'] or 'Pipeline'}</b></small>
+                        </div>
+                        <div style="text-align:right;">
+                          <span style="font-size:1.05rem;font-weight:800;color:#F2EFE9;">AED {float(p_match['quoted_price'] or 0):,.0f}</span><br>
+                          <small style="color:#9BA482;">Tech: {p_match['tech_drawing_status']} | Sample: {p_match['sample_status']}</small>
+                          <div style="margin-top:.3rem;">{p_folder_btn}</div>
+                        </div>
                       </div>
-                      <div style="text-align:right;">
-                        <span style="font-size:1.05rem;font-weight:800;color:#F2EFE9;">AED {float(p_match['quoted_price'] or 0):,.0f}</span><br>
-                        <small style="color:#9BA482;">Tech: {p_match['tech_drawing_status']} | Sample: {p_match['sample_status']}</small>
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.75rem;margin-top:.65rem;padding-top:.6rem;border-top:1px solid #414A37;">
+                        <div>
+                          <strong style="color:#C2C5B2;font-size:.82rem;">📝 Project MOMs ({len(p_moms)})</strong>
+                          {p_moms_li}
+                          <details style="margin-top:.35rem;">
+                            <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">+ Log MOM Linked to GPAC</summary>
+                            <form method="POST" action="/api/mom-create" style="display:flex;flex-direction:column;gap:.3rem;margin-top:.35rem;">
+                              <input type="hidden" name="token" value="{tok}">
+                              <input type="hidden" name="engagement_code" value="{p_code_esc}">
+                              <input type="hidden" name="client_name" value="{html.escape(p_match['client_name'])}">
+                              <input type="hidden" name="return_tab" value="retrieval">
+                              <input type="hidden" name="project_q" value="{p_code_esc}">
+                              <input type="text" name="gpac_activity_id" placeholder="Existing ACT-xxx (or leave blank to auto-log)">
+                              <input type="text" name="summary_md" placeholder="MOM summary..." required>
+                              <input type="text" name="decisions_md" placeholder="Key decisions (optional)">
+                              <input type="url" name="drive_doc_url" placeholder="Google Doc URL (optional)">
+                              <button type="submit" class="btn-sm">Save MOM</button>
+                            </form>
+                          </details>
+                        </div>
+                        <div>
+                          <strong style="color:#C2C5B2;font-size:.82rem;">📎 Drive Links ({len(p_atts)} — Metadata Only)</strong>
+                          {p_atts_li}
+                          <details style="margin-top:.35rem;">
+                            <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">+ Attach Google Drive Link</summary>
+                            <form method="POST" action="/api/drive-attach" style="display:flex;flex-direction:column;gap:.3rem;margin-top:.35rem;">
+                              <input type="hidden" name="token" value="{tok}">
+                              <input type="hidden" name="engagement_code" value="{p_code_esc}">
+                              <input type="hidden" name="return_tab" value="retrieval">
+                              <input type="hidden" name="project_q" value="{p_code_esc}">
+                              <input type="text" name="file_name" placeholder="File / Photo Name" required>
+                              <input type="url" name="drive_url" placeholder="https://drive.google.com/..." required>
+                              <select name="category">{drv_cat_opts_360}</select>
+                              <button type="submit" class="btn-sm">Attach Drive Link</button>
+                            </form>
+                          </details>
+                        </div>
                       </div>
                     </div>"""
 
@@ -846,6 +1279,15 @@ def render_dashboard(
                     f"🏗️ {html.escape(it['eng_code'])} — {html.escape(it['client_name'] or '')}</a>"
                 ) if it["eng_code"] else "<span class='pill'>General</span>"
 
+                gcal_status = it["gcal_sync_status"] or ""
+                gcal_badge = f"<span class='badge' title='{html.escape(it['gcal_event_id'] or '')}'>📅 {html.escape(gcal_status)}</span>" if gcal_status else ""
+                gcal_sync_btn = (
+                    f"<form method='POST' action='/api/calendar-sync-gcal' style='margin:0;'>"
+                    f"<input type='hidden' name='token' value='{tok}'><input type='hidden' name='item_id' value='{it['id']}'>"
+                    f"<input type='hidden' name='return_tab' value='retrieval'><input type='hidden' name='project_q' value='{html.escape(project_q)}'>"
+                    f"<button type='submit' class='btn-sm' style='padding:.2rem .45rem;font-size:.72rem;'>🔄 GCal</button></form>"
+                ) if due_val else ""
+
                 task_cards_list.append(f"""
                 <div class="task-card" style="border-left:5px solid {border_col};{card_opacity}">
                   <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:.5rem;margin-bottom:.45rem;flex-wrap:wrap;">
@@ -854,6 +1296,7 @@ def render_dashboard(
                       <b>#{it['id']}</b>
                       <span class="badge">{it['tag']}</span>
                       {urg_badge}
+                      {gcal_badge}
                     </div>
                     <div style="display:flex;gap:.35rem;align-items:center;">
                       <a href="/?tab=retrieval&stakeholder_q={urllib.parse.quote(it['stk_name'])}&token={tok}" class="pill">👤 @{html.escape(it['stk_name'])} [{it['target_layer'] or 'Management'}]</a>
@@ -861,7 +1304,7 @@ def render_dashboard(
                     </div>
                   </div>
                   <div id="item-text-{it['id']}" style="font-size:.93rem;line-height:1.45;margin-bottom:.45rem;{strike}">{safe_c}</div>
-                  <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #414A37;padding-top:.35rem;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #414A37;padding-top:.35rem;gap:.4rem;flex-wrap:wrap;">
                     <details>
                       <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">✏️ Edit Task / Reassign</summary>
                       <form method="POST" action="/api/item-edit" style="display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.35rem;">
@@ -876,14 +1319,17 @@ def render_dashboard(
                         <button type="submit" class="btn-sm">Save</button>
                       </form>
                     </details>
-                    <form method="POST" action="/api/item-delete" style="margin:0;">
-                      <input type="hidden" name="token" value="{tok}">
-                      <input type="hidden" name="item_id" value="{it['id']}">
-                      <input type="hidden" name="stakeholder_q" value="{html.escape(stakeholder_q)}">
-                      <input type="hidden" name="project_q" value="{html.escape(project_q)}">
-                      <input type="hidden" name="layer_q" value="{html.escape(layer_q)}">
-                      <button type="submit" class="btn-sm" style="background:#583111;padding:.2rem .5rem;font-size:.72rem;">✕ Delete</button>
-                    </form>
+                    <div style="display:flex;gap:.3rem;align-items:center;">
+                      {gcal_sync_btn}
+                      <form method="POST" action="/api/item-delete" style="margin:0;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="item_id" value="{it['id']}">
+                        <input type="hidden" name="stakeholder_q" value="{html.escape(stakeholder_q)}">
+                        <input type="hidden" name="project_q" value="{html.escape(project_q)}">
+                        <input type="hidden" name="layer_q" value="{html.escape(layer_q)}">
+                        <button type="submit" class="btn-sm" style="background:#583111;padding:.2rem .5rem;font-size:.72rem;">✕ Delete</button>
+                      </form>
+                    </div>
                   </div>
                 </div>""")
 
@@ -895,6 +1341,7 @@ def render_dashboard(
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.65rem;">
                 <h3 style="margin:0;color:#D4B483;">🔍 Searchable Stakeholder & Project Dossier</h3>
                 <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+                  <a href="/api/export-agenda?token={tok}" class="btn-gpac">⬇ Export Agenda (.TXT)</a>
                   <a href="/?tab=retrieval&show_reminders=1&token={tok}" class="btn-agenda">📲 All Morning WhatsApp Cards</a>
                   <a href="/?tab=retrieval&token={tok}" class="btn-secondary" style="text-decoration:none;">↺ Reset Filter</a>
                 </div>
@@ -1005,10 +1452,11 @@ def render_dashboard(
             </div>"""
 
         # =====================================================================
-        # TAB 4: ACTIVE PROJECTS (WITH RETURN TO PIPELINE & DELETE)
+        # TAB 4: ACTIVE PROJECTS (WITH DRIVE FOLDERS, DRIVE LINKS & RETURN TO PIPELINE)
         # =====================================================================
         elif tab == "projects":
             projs = conn.execute("SELECT * FROM engagements WHERE domain = 'ACTIVE_PROJECT' ORDER BY updated_at DESC").fetchall()
+            drv_cat_opts = "".join([f"<option value='{html.escape(c)}'>{html.escape(c)}</option>" for c in DRIVE_ATTACHMENT_CATEGORIES])
             rows_html = ""
             for p in projs:
                 code_esc = html.escape(p["code"])
@@ -1018,12 +1466,17 @@ def render_dashboard(
                 adv_chk = "checked" if p["advance_collected"] else ""
                 prog_chk = "checked" if p["progress_payment_collected"] else ""
                 fin_chk = "checked" if p["final_payment_collected"] else ""
+                drv_open_pill = (
+                    f"<a href='{html.escape(p['drive_folder_url'])}' target='_blank' rel='noopener' class='pill active'>📁 Open Drive</a>"
+                    if p["drive_folder_url"] else ""
+                )
                 rows_html += f"""
                 <tr>
                   <td>
                     <b>{code_esc}</b><br><small>{html.escape(p['client_name'])} — {html.escape(p['title'])}</small>
                     <div style="display:flex;gap:.3rem;margin-top:.35rem;flex-wrap:wrap;">
                       <a href="/?tab=retrieval&project_q={code_esc}&token={tok}" class="pill active">🔍 Dossier</a>
+                      {drv_open_pill}
                       <form method="POST" action="/api/project-return-to-pipeline" style="margin:0;">
                         <input type="hidden" name="token" value="{tok}">
                         <input type="hidden" name="code" value="{code_esc}">
@@ -1037,6 +1490,16 @@ def render_dashboard(
                         <button type="submit" class="btn-sm" style="background:#583111;font-size:.72rem;padding:.22rem .5rem;">🗑️</button>
                       </form>
                     </div>
+                    <details style="margin-top:.35rem;">
+                      <summary style="cursor:pointer;color:#D4B483;font-size:.75rem;font-weight:600;">📁 Drive Folder ({html.escape(p['drive_folder_id'] or 'Not linked')})</summary>
+                      <form method="POST" action="/api/project-drive-folder" style="display:flex;gap:.3rem;flex-wrap:wrap;margin-top:.3rem;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="code" value="{code_esc}">
+                        <input type="hidden" name="return_tab" value="projects">
+                        <input type="url" name="drive_folder_url" value="{html.escape(p['drive_folder_url'] or '')}" placeholder="Paste Google Drive folder URL (or leave blank to format/ensure)" style="flex:1;min-width:190px;">
+                        <button type="submit" class="btn-sm">Save / Ensure</button>
+                      </form>
+                    </details>
                   </td>
                   <td colspan="6">
                     <form method="POST" action="/api/project-update" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:.4rem;align-items:center;margin:0;">
@@ -1055,39 +1518,135 @@ def render_dashboard(
                     </form>
                   </td>
                 </tr>"""
-            body_html = f"<div class='card'><h3>🏗️ Active Projects ({len(projs)} Mobilized)</h3><table class='resp-table'><thead><tr><th>Project & Pipeline Return</th><th>Macro Phase / Tech Drawing / Samples / Value (AED) / Payments / Save</th></tr></thead><tbody>{rows_html or '<tr><td colspan=\"2\">No active projects yet. Click 🚀 Mobilize on any deal in Tab 3.</td></tr>'}</tbody></table></div>"
 
-        # =====================================================================
-        # TAB 5: PERSONAL TASKS (ISOLATED FROM GPAC)
-        # =====================================================================
-        elif tab == "personal":
-            p_items = conn.execute("SELECT * FROM items WHERE is_personal = 1 ORDER BY id DESC").fetchall()
-            p_list = []
-            for pit in p_items:
-                p_done = pit["status"] == "Completed"
-                p_btn = "↺" if p_done else "✓"
-                p_style = "text-decoration:line-through;color:#9BA482;" if p_done else ""
-                p_list.append(f"""<tr>
-                  <td><button type="button" class="btn-sm" onclick="ajaxToggleItem({pit['id']}, this)">{p_btn}</button></td>
-                  <td>#{pit['id']}</td>
-                  <td id="item-text-{pit['id']}" style="{p_style}">{html.escape(pit['content'])}</td>
-                  <td>{pit['due_date'] or '—'}</td>
-                  <td><form method="POST" action="/api/item-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="item_id" value="{pit['id']}"><input type="hidden" name="tab" value="personal"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
-                </tr>""")
-            rows_html = "".join(p_list)
+            recent_drive_atts = list_drive_attachments(limit=25)
+            drive_att_rows = "".join([
+                f"<tr><td><b>DRV-#{a['id']}</b></td><td><span class='badge'>{html.escape(a.get('category') or 'General')}</span></td>"
+                f"<td><a href='{html.escape(a['drive_url'])}' target='_blank' rel='noopener' style='color:#D4B483;font-weight:700;'>📎 {html.escape(a['file_name'])}</a></td>"
+                f"<td>{html.escape(a.get('engagement_code') or 'General')}</td>"
+                f"<td>{html.escape(a.get('gpac_activity_id') or '—')}</td>"
+                f"<td><code>{html.escape(a.get('drive_file_id') or '—')}</code></td></tr>"
+                for a in recent_drive_atts
+            ]) or "<tr><td colspan='6'>No Drive links attached yet.</td></tr>"
+
             body_html = f"""
-            <div class="card"><h3>🔒 Personal Tasks (Strictly Isolated from GPAC & Business Exports)</h3>
-              <form method="POST" action="/api/personal-add" style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem;">
-                <input type="hidden" name="token" value="{tok}"><input type="text" name="content" placeholder="Personal task..." required style="flex:1;"><input type="date" name="due_date"><button type="submit" class="btn-exec">+ Add</button>
+            <div class="card"><h3>🏗️ Active Projects ({len(projs)} Mobilized)</h3>
+              <table class="resp-table"><thead><tr><th>Project, Drive Folder & Pipeline Return</th><th>Macro Phase / Tech Drawing / Samples / Value (AED) / Payments / Save</th></tr></thead>
+              <tbody>{rows_html or '<tr><td colspan="2">No active projects yet. Click 🚀 Mobilize on any deal in Tab 3.</td></tr>'}</tbody></table>
+            </div>
+            <div class="card">
+              <h4 style="margin:0 0 .55rem 0;color:#D4B483;">📎 Attach Google Drive File / Photo Link (Metadata Only — Zero Binary Blobs)</h4>
+              <form method="POST" action="/api/drive-attach" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.5rem;margin-bottom:.85rem;">
+                <input type="hidden" name="token" value="{tok}">
+                <input type="hidden" name="return_tab" value="projects">
+                <select name="engagement_code">{opp_options}</select>
+                <select name="category">{drv_cat_opts}</select>
+                <input type="text" name="file_name" placeholder="File / Photo Name" required>
+                <input type="url" name="drive_url" placeholder="https://drive.google.com/..." required>
+                <input type="text" name="gpac_activity_id" placeholder="GPAC ACT-xxx (optional)">
+                <input type="text" name="notes" placeholder="Notes (optional)">
+                <button type="submit" class="btn-exec">+ Link Drive File</button>
               </form>
-              <table class="resp-table"><thead><tr><th>Done</th><th>ID</th><th>Task</th><th>Due</th><th>Del</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">None</td></tr>'}</tbody></table>
+              <table class="resp-table"><thead><tr><th>ID</th><th>Category</th><th>File Link</th><th>Project</th><th>GPAC ACT</th><th>Drive File ID</th></tr></thead>
+              <tbody>{drive_att_rows}</tbody></table>
             </div>"""
 
         # =====================================================================
-        # TAB 6: CALENDAR & TEXT-ONLY MOM REPOSITORY
+        # TAB 5: PASSCODE-GATED PERSONAL VAULT (TASKS + PERSONAL NOTES/IDEAS)
+        # =====================================================================
+        elif tab == "personal":
+            if not personal_unlocked:
+                body_html = f"""
+                <div class="card" style="max-width:440px;margin:1.5rem auto;border-color:#936338;">
+                  <h3 style="margin:0 0 .5rem 0;color:#D4B483;">🔒 Personal Vault Locked</h3>
+                  <p style="margin:0 0 .9rem 0;color:#C2C5B2;font-size:.86rem;">
+                    Enter your Personal Passcode to view Personal Tasks and Personal Notes/Ideas.
+                    Personal records are strictly isolated from GPAC exports and Executive Agendas.
+                  </p>
+                  <form method="POST" action="/api/personal-unlock" style="display:flex;gap:.5rem;flex-wrap:wrap;">
+                    <input type="hidden" name="token" value="{tok}">
+                    <input type="password" name="passcode" placeholder="Enter Personal Passcode..." required autofocus style="flex:1;">
+                    <button type="submit" class="btn-exec">🔓 Unlock Vault</button>
+                  </form>
+                </div>"""
+            else:
+                p_items = conn.execute("SELECT * FROM items WHERE is_personal = 1 ORDER BY id DESC").fetchall()
+                p_notes = conn.execute("SELECT * FROM notes_ideas WHERE is_personal = 1 ORDER BY updated_at DESC, id DESC LIMIT 100").fetchall()
+                p_list = []
+                for pit in p_items:
+                    p_done = pit["status"] == "Completed"
+                    p_btn = "↺" if p_done else "✓"
+                    p_style = "text-decoration:line-through;color:#9BA482;" if p_done else ""
+                    p_sync_badge = f"<span class='badge'>{html.escape(pit['gcal_sync_status'])}</span>" if pit["gcal_sync_status"] else ""
+                    p_sync_btn = (
+                        f"<form method='POST' action='/api/calendar-sync-gcal' style='display:inline;margin:0;'>"
+                        f"<input type='hidden' name='token' value='{tok}'><input type='hidden' name='item_id' value='{pit['id']}'>"
+                        f"<input type='hidden' name='return_tab' value='personal'>"
+                        f"<button type='submit' class='btn-sm' style='padding:.2rem .45rem;font-size:.72rem;'>🔄 GCal</button></form>"
+                    ) if pit["due_date"] else ""
+                    p_list.append(f"""<tr>
+                      <td><button type="button" class="btn-sm" onclick="ajaxToggleItem({pit['id']}, this)">{p_btn}</button></td>
+                      <td>#{pit['id']}</td>
+                      <td id="item-text-{pit['id']}" style="{p_style}">{html.escape(pit['content'])} {p_sync_badge}</td>
+                      <td>{pit['due_date'] or '—'} {p_sync_btn}</td>
+                      <td><form method="POST" action="/api/item-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="item_id" value="{pit['id']}"><input type="hidden" name="tab" value="personal"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                    </tr>""")
+                rows_html = "".join(p_list)
+
+                p_note_rows = "".join([
+                    f"""<tr>
+                      <td><b>NOTE-#{pn['id']}</b></td>
+                      <td><span class="badge">{html.escape(pn['category'] or 'Personal')}</span></td>
+                      <td><b>{html.escape(pn['title'])}</b><br><small style="color:#C2C5B2;white-space:pre-wrap;">{html.escape(pn['body_md'] or '')}</small></td>
+                      <td><small>{html.escape(pn['tags'] or '—')}</small></td>
+                      <td><form method="POST" action="/api/note-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="note_id" value="{pn['id']}"><input type="hidden" name="return_tab" value="personal"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                    </tr>"""
+                    for pn in p_notes
+                ]) or "<tr><td colspan='5'>No personal notes or ideas yet.</td></tr>"
+
+                p_cat_opts = "".join([f"<option value='{html.escape(c)}' {'selected' if c=='Personal' else ''}>{html.escape(c)}</option>" for c in NOTE_CATEGORIES])
+
+                body_html = f"""
+                <div class="card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem;">
+                    <h3 style="margin:0;color:#D4B483;">🔓 Personal Vault — Tasks & Notes (Strictly Isolated from GPAC & Agendas)</h3>
+                    <form method="POST" action="/api/personal-lock" style="margin:0;">
+                      <input type="hidden" name="token" value="{tok}">
+                      <button type="submit" class="btn-sm" style="background:#583111;">🔒 Lock Personal Vault</button>
+                    </form>
+                  </div>
+                  <form method="POST" action="/api/personal-add" style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem;">
+                    <input type="hidden" name="token" value="{tok}"><input type="text" name="content" placeholder="Personal task..." required style="flex:1;"><input type="date" name="due_date"><button type="submit" class="btn-exec">+ Add Task</button>
+                  </form>
+                  <table class="resp-table"><thead><tr><th>Done</th><th>ID</th><th>Task</th><th>Due / GCal</th><th>Del</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">None</td></tr>'}</tbody></table>
+                </div>
+                <div class="card">
+                  <h4 style="margin:0 0 .55rem 0;color:#D4B483;">💡 Personal Notes & Ideas ({len(p_notes)})</h4>
+                  <form method="POST" action="/api/note-add" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.5rem;margin-bottom:.85rem;">
+                    <input type="hidden" name="token" value="{tok}">
+                    <input type="hidden" name="is_personal" value="1">
+                    <input type="hidden" name="return_tab" value="personal">
+                    <input type="text" name="title" placeholder="Personal note or idea title..." required>
+                    <select name="category">{p_cat_opts}</select>
+                    <input type="text" name="tags" placeholder="Tags (comma-separated)">
+                    <input type="text" name="body_md" placeholder="Details / brainstorm..." style="grid-column:1 / -1;">
+                    <button type="submit" class="btn-exec">+ Save Personal Note</button>
+                  </form>
+                  <table class="resp-table"><thead><tr><th>ID</th><th>Category</th><th>Note / Idea</th><th>Tags</th><th>Del</th></tr></thead><tbody>{p_note_rows}</tbody></table>
+                </div>"""
+
+        # =====================================================================
+        # TAB 6: CALENDAR, GOOGLE CALENDAR SYNC & GPAC-LINKED MOM REPOSITORY
         # =====================================================================
         elif tab == "calendar":
             appts = conn.execute("SELECT a.*, e.code AS eng_code FROM appointments a LEFT JOIN engagements e ON a.engagement_id = e.id ORDER BY a.appt_date ASC").fetchall()
+            recent_acts_for_mom = conn.execute("SELECT activity_id, log_date, client, activity_type FROM gpac_activities ORDER BY activity_id DESC LIMIT 30").fetchall()
+            act_opts = "<option value=''>-- Auto-log new GPAC Activity (ACT-xxx) --</option>" + "".join([
+                f"<option value='{html.escape(a['activity_id'])}'>{html.escape(a['activity_id'])} — {html.escape(a['client'] or '')} ({html.escape(a['activity_type'] or '')}, {html.escape(a['log_date'] or '')})</option>"
+                for a in recent_acts_for_mom
+            ])
+            drv_cat_opts_cal = "".join([f"<option value='{html.escape(c)}'>{html.escape(c)}</option>" for c in DRIVE_ATTACHMENT_CATEGORIES])
+
             mom_modal = ""
             if view_mom_id:
                 mom_txt_esc = html.escape(format_shareable_mom(view_mom_id))
@@ -1108,10 +1667,12 @@ def render_dashboard(
                 aid = ap["id"]
                 safe_mom = html.escape(ap["mom_summary"] or "")
                 mom_snip = f"<div style='margin-top:.3rem;padding:.45rem;background:#232A1E;border-radius:6px;font-size:.79rem;white-space:pre-wrap;'>{safe_mom[:280]}</div>" if safe_mom else ""
+                gcal_st = ap["gcal_sync_status"] or "Not Synced"
+                gcal_ev_title = f"Event ID: {ap['gcal_event_id']}" if ap["gcal_event_id"] else "Not yet pushed to Google Calendar"
 
                 cal_rows += f"""
                 <tr>
-                  <td><b>CAL-#{aid}</b><br><span class="badge">{ap['status']}</span></td>
+                  <td><b>CAL-#{aid}</b><br><span class="badge">{ap['status']}</span><br><span class="badge" style="margin-top:.2rem;" title="{html.escape(gcal_ev_title)}">GCal: {html.escape(gcal_st)}</span></td>
                   <td><b>{ap['appt_date']}</b><br><small>{html.escape(ap['appt_time'] or '10:00')} ({ap['appt_type']})</small></td>
                   <td>
                     <b>{html.escape(ap['client_name'])}</b> — {html.escape(ap['title'])}
@@ -1137,14 +1698,52 @@ def render_dashboard(
                         <button type="submit" class="btn-sm">Update Date</button>
                       </form>
                     </details>
-                    <a href="/?tab=calendar&view_mom_id={aid}&token={tok}" class="pill active">📤 View MOM</a>
-                    <a href="/api/export-ics?appt_id={aid}&token={tok}" class="pill">📅 .ICS</a>
+                    <div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;">
+                      <form method="POST" action="/api/calendar-sync-gcal" style="margin:0;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="appt_id" value="{aid}">
+                        <input type="hidden" name="return_tab" value="calendar">
+                        <button type="submit" class="btn-sm">🔄 Sync GCal</button>
+                      </form>
+                      <a href="/?tab=calendar&view_mom_id={aid}&token={tok}" class="pill active">📤 View MOM</a>
+                      <a href="/api/export-ics?appt_id={aid}&token={tok}" class="pill">📅 .ICS</a>
+                    </div>
+                  </td>
+                </tr>"""
+
+            structured_moms = get_meeting_minutes(limit=25)
+            mom_rows_html = ""
+            for m in structured_moms:
+                m_doc_link = (
+                    f"<a href='{html.escape(m['drive_doc_url'])}' target='_blank' rel='noopener' class='pill active'>📄 Drive Doc</a>"
+                    if m.get("drive_doc_url") else ""
+                )
+                m_dec_snip = f"<br><small style='color:#D4B483;'>Decisions: {html.escape(m['decisions_md'][:160])}</small>" if m.get("decisions_md") else ""
+                mom_rows_html += f"""<tr>
+                  <td><b>MOM-#{m['id']}</b><br><span class="badge">{html.escape(m.get('gpac_activity_id') or 'Unlinked')}</span></td>
+                  <td>{html.escape(m.get('meeting_date') or '')}<br><small>{html.escape(m.get('engagement_code') or 'General')}</small></td>
+                  <td><b>{html.escape(m.get('client_name') or 'Unassigned')}</b><br><small style="white-space:pre-wrap;">{html.escape((m.get('summary_md') or '')[:220])}</small>{m_dec_snip}</td>
+                  <td>
+                    {m_doc_link}
+                    <details style="margin-top:.3rem;">
+                      <summary style="cursor:pointer;color:#D4B483;font-size:.75rem;font-weight:600;">📎 Attach Drive Link</summary>
+                      <form method="POST" action="/api/drive-attach" style="display:flex;flex-direction:column;gap:.28rem;margin-top:.3rem;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="mom_id" value="{m['id']}">
+                        <input type="hidden" name="gpac_activity_id" value="{html.escape(m.get('gpac_activity_id') or '')}">
+                        <input type="hidden" name="return_tab" value="calendar">
+                        <input type="text" name="file_name" placeholder="File / Photo Name" required>
+                        <input type="url" name="drive_url" placeholder="https://drive.google.com/..." required>
+                        <select name="category">{drv_cat_opts_cal}</select>
+                        <button type="submit" class="btn-sm">Attach</button>
+                      </form>
+                    </details>
                   </td>
                 </tr>"""
 
             body_html = f"""
             {mom_modal}
-            <div class="card"><h3>📅 Executive Calendar & Text MOM Repository</h3>
+            <div class="card"><h3>📅 Executive Calendar, Google Calendar Sync & Text MOM Repository</h3>
               <form method="POST" action="/api/calendar-book" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.5rem;">
                 <input type="hidden" name="token" value="{tok}">
                 <select name="appt_type"><option value="Client Meeting">🤝 Client Meeting</option><option value="Site Visit">🏗️ Site Visit</option></select>
@@ -1153,10 +1752,29 @@ def render_dashboard(
                 <input type="text" name="client_name" placeholder="Client Name">
                 <select name="engagement_code">{opp_options}</select>
                 <input type="text" name="title" placeholder="Meeting Purpose" required>
-                <button type="submit" class="btn-exec">+ Book</button>
+                <button type="submit" class="btn-exec">+ Book & Sync GCal</button>
               </form>
             </div>
-            <div class="card"><table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Visit & Text MOM</th><th>MOM Entry & Actions</th></tr></thead><tbody>{cal_rows or '<tr><td colspan="4">No appointments booked yet.</td></tr>'}</tbody></table></div>"""
+            <div class="card"><table class="resp-table"><thead><tr><th>ID & GCal</th><th>Date</th><th>Visit & Text MOM</th><th>MOM Entry, GCal Sync & ICS</th></tr></thead><tbody>{cal_rows or '<tr><td colspan="4">No appointments booked yet.</td></tr>'}</tbody></table></div>
+            <div class="card">
+              <h4 style="margin:0 0 .55rem 0;color:#D4B483;">📝 Structured Meeting Minutes Linked to GPAC (`meeting_minutes`)</h4>
+              <form method="POST" action="/api/mom-create" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.5rem;margin-bottom:.85rem;">
+                <input type="hidden" name="token" value="{tok}">
+                <input type="hidden" name="return_tab" value="calendar">
+                <select name="gpac_activity_id">{act_opts}</select>
+                <select name="engagement_code">{opp_options}</select>
+                <input type="text" name="client_name" placeholder="Client Name">
+                <input type="date" name="meeting_date" value="{today_str}">
+                <input type="text" name="attendees" placeholder="Attendees">
+                <input type="url" name="drive_doc_url" placeholder="Google Doc URL (optional)">
+                <input type="text" name="summary_md" placeholder="Meeting summary..." required style="grid-column:1 / -1;">
+                <input type="text" name="decisions_md" placeholder="Key decisions (optional)">
+                <input type="text" name="action_items" placeholder="Action items (semicolon-separated)">
+                <button type="submit" class="btn-exec">+ Save Linked MOM</button>
+              </form>
+              <table class="resp-table"><thead><tr><th>MOM / GPAC</th><th>Date / Project</th><th>Client & Summary</th><th>Drive Links</th></tr></thead>
+              <tbody>{mom_rows_html or '<tr><td colspan="4">No structured MOMs logged yet.</td></tr>'}</tbody></table>
+            </div>"""
 
         # =====================================================================
         # TAB 7: GPAC WEEKLY DASHBOARD & EXPORT CENTER
@@ -1281,6 +1899,53 @@ def render_dashboard(
               <pre id="gpac-json-code" class="codeblock">{html.escape(bundle['json_str'])}</pre>
             </div>"""
 
+        # =====================================================================
+        # TAB 8: WORK NOTES & IDEAS (STRICTLY is_personal = 0)
+        # =====================================================================
+        elif tab == "notes":
+            w_notes = conn.execute("""
+                SELECT n.*, e.code AS eng_code, e.client_name AS eng_client
+                FROM notes_ideas n
+                LEFT JOIN engagements e ON n.engagement_id = e.id
+                WHERE n.is_personal = 0
+                ORDER BY n.updated_at DESC, n.id DESC LIMIT 100
+            """).fetchall()
+            n_cat_opts = "".join([
+                f"<option value='{html.escape(c)}'>{html.escape(c)}</option>"
+                for c in NOTE_CATEGORIES if c != "Personal"
+            ])
+            n_rows = "".join([
+                f"""<tr>
+                  <td><b>NOTE-#{n['id']}</b><br><span class="badge">{html.escape(n['category'] or 'Note')}</span></td>
+                  <td><b>{html.escape(n['title'])}</b><br><small style="color:#C2C5B2;white-space:pre-wrap;">{html.escape(n['body_md'] or '')}</small></td>
+                  <td>{html.escape(n['eng_code'] or n['domain'] or 'WORK')}{(' — ' + html.escape(n['eng_client'])) if n['eng_client'] else ''}</td>
+                  <td><small>{html.escape(n['tags'] or '—')}</small></td>
+                  <td><form method="POST" action="/api/note-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="note_id" value="{n['id']}"><input type="hidden" name="return_tab" value="notes"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                </tr>"""
+                for n in w_notes
+            ]) or "<tr><td colspan='5'>No work notes or ideas captured yet.</td></tr>"
+
+            body_html = f"""
+            <div class="card">
+              <h3 style="margin:0 0 .6rem 0;color:#D4B483;">💡 Work Notes, Ideas & Brainstorms (Isolated from GPAC & Personal Vault)</h3>
+              <form method="POST" action="/api/note-add" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:.5rem;">
+                <input type="hidden" name="token" value="{tok}">
+                <input type="hidden" name="is_personal" value="0">
+                <input type="hidden" name="return_tab" value="notes">
+                <input type="text" name="title" placeholder="Note / Idea title..." required>
+                <select name="category">{n_cat_opts}</select>
+                <select name="engagement_code">{opp_options}</select>
+                <input type="text" name="tags" placeholder="Tags (comma-separated)">
+                <input type="text" name="body_md" placeholder="Details, strategy notes, or brainstorm..." style="grid-column:1 / -1;">
+                <button type="submit" class="btn-exec">+ Save Work Note / Idea</button>
+              </form>
+            </div>
+            <div class="card">
+              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">📚 Captured Work Notes & Ideas ({len(w_notes)})</h4>
+              <table class="resp-table"><thead><tr><th>ID / Category</th><th>Title & Notes</th><th>Project / Domain</th><th>Tags</th><th>Del</th></tr></thead>
+              <tbody>{n_rows}</tbody></table>
+            </div>"""
+
     banner_box = f"<div class='banner'>{html.escape(eff_banner)}</div>" if eff_banner else ""
 
     return HTMLResponse(f"""<!DOCTYPE html>
@@ -1362,9 +2027,10 @@ async function ajaxToggleItem(itemId, btnEl) {{
       <a href="/?tab=retrieval&token={tok}" class="tab-link {'active' if tab=='retrieval' else ''}">2. 🔍 Agenda ({counts['tasks']})</a>
       <a href="/?tab=sales&token={tok}" class="tab-link {'active' if tab=='sales' else ''}">3. 📊 Pipeline ({counts['opps']})</a>
       <a href="/?tab=projects&token={tok}" class="tab-link {'active' if tab=='projects' else ''}">4. 🏗️ Projects ({counts['active_projs']})</a>
-      <a href="/?tab=personal&token={tok}" class="tab-link {'active' if tab=='personal' else ''}">5. 🔒 Personal ({counts['personal']})</a>
+      <a href="/?tab=personal&token={tok}" class="tab-link {'active' if tab=='personal' else ''}">5. {'🔓 Personal (' + str(counts['personal']) + ')' if personal_unlocked else '🔒 Personal'}</a>
       <a href="/?tab=calendar&token={tok}" class="tab-link {'active' if tab=='calendar' else ''}">6. 📅 Calendar ({counts['appts']})</a>
       <a href="/?tab=gpac&token={tok}" class="tab-link {'active' if tab=='gpac' else ''}">7. 📈 GPAC ({counts['gpac_week']})</a>
+      <a href="/?tab=notes&token={tok}" class="tab-link {'active' if tab=='notes' else ''}">8. 💡 Notes ({counts['notes']})</a>
       <a href="/logout" class="tab-link" style="background:#583111;color:#F2EFE9;border-color:#936338;" title="Terminate Session & Clear Cookie">🔒 Lock</a>
     </nav>
   </header>

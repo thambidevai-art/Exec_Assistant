@@ -312,6 +312,17 @@ def init_db() -> None:
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS inbox_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            raw_text TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'orchestrator',
+            routed_target TEXT NOT NULL DEFAULT 'notes_ideas',
+            target_id INTEGER,
+            is_personal INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'Triaged',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
         -- High-speed B-Tree Indexes for sub-millisecond filtering
         CREATE INDEX IF NOT EXISTS idx_items_status_personal ON items(is_personal, status, due_date);
         CREATE INDEX IF NOT EXISTS idx_items_stk ON items(stakeholder_id);
@@ -354,6 +365,7 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_drive_att_eng ON drive_attachments(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_drive_att_act ON drive_attachments(gpac_activity_id);
         CREATE INDEX IF NOT EXISTS idx_drive_att_mom ON drive_attachments(mom_id);
+        CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_items(status, is_personal, created_at);
         """)
 
         default_counters = [
