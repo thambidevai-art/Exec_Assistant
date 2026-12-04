@@ -27,6 +27,18 @@ IFM_MODEL = os.getenv("IFM_MODEL", "IFM/K2-Horizon-375B-A23B").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 BACKUP_LLM_ENABLED = False
 
+# Google Calendar & Google Drive Integration Settings (Metadata/Link-Only — Zero Local Blobs)
+GCAL_CALENDAR_ID = os.getenv("GCAL_CALENDAR_ID", "primary").strip()
+GCAL_TIMEZONE = os.getenv("GCAL_TIMEZONE", "Asia/Dubai").strip()
+GDRIVE_ROOT_FOLDER_ID = os.getenv("GDRIVE_ROOT_FOLDER_ID", "").strip()
+GDRIVE_ROOT_FOLDER_NAME = os.getenv("GDRIVE_ROOT_FOLDER_NAME", "800Retail Executive Assistant").strip()
+GOOGLE_OAUTH_CREDENTIALS_FILE = os.getenv(
+    "GOOGLE_OAUTH_CREDENTIALS_FILE", os.path.join(BASE_DIR, "google_credentials.json")
+).strip()
+GOOGLE_OAUTH_TOKEN_FILE = os.getenv(
+    "GOOGLE_OAUTH_TOKEN_FILE", os.path.join(BASE_DIR, "google_token.json")
+).strip()
+
 
 def _load_keys_json() -> dict:
     if os.path.exists(KEYS_FILE):
@@ -77,6 +89,42 @@ def save_whatsapp_config(provider: str, phone_number_id: str, api_url: str, api_
     data["WA_API_URL"] = (api_url or "").strip()
     if api_token and api_token.strip():
         data["WA_API_TOKEN"] = api_token.strip()
+    _save_keys_json(data)
+
+
+def get_google_workspace_config() -> dict:
+    data = _load_keys_json()
+    return {
+        "gcal_calendar_id": (data.get("GCAL_CALENDAR_ID") or GCAL_CALENDAR_ID or "primary").strip(),
+        "gcal_timezone": (data.get("GCAL_TIMEZONE") or GCAL_TIMEZONE or "Asia/Dubai").strip(),
+        "gdrive_root_folder_id": (data.get("GDRIVE_ROOT_FOLDER_ID") or GDRIVE_ROOT_FOLDER_ID or "").strip(),
+        "gdrive_root_folder_name": (
+            data.get("GDRIVE_ROOT_FOLDER_NAME") or GDRIVE_ROOT_FOLDER_NAME or "800Retail Executive Assistant"
+        ).strip(),
+        "oauth_credentials_file": (
+            data.get("GOOGLE_OAUTH_CREDENTIALS_FILE") or GOOGLE_OAUTH_CREDENTIALS_FILE
+        ).strip(),
+        "oauth_token_file": (
+            data.get("GOOGLE_OAUTH_TOKEN_FILE") or GOOGLE_OAUTH_TOKEN_FILE
+        ).strip(),
+    }
+
+
+def save_google_workspace_config(
+    gcal_calendar_id: str = "",
+    gcal_timezone: str = "",
+    gdrive_root_folder_id: str = "",
+    gdrive_root_folder_name: str = "",
+) -> None:
+    data = _load_keys_json()
+    if gcal_calendar_id and gcal_calendar_id.strip():
+        data["GCAL_CALENDAR_ID"] = gcal_calendar_id.strip()
+    if gcal_timezone and gcal_timezone.strip():
+        data["GCAL_TIMEZONE"] = gcal_timezone.strip()
+    if gdrive_root_folder_id and gdrive_root_folder_id.strip():
+        data["GDRIVE_ROOT_FOLDER_ID"] = gdrive_root_folder_id.strip()
+    if gdrive_root_folder_name and gdrive_root_folder_name.strip():
+        data["GDRIVE_ROOT_FOLDER_NAME"] = gdrive_root_folder_name.strip()
     _save_keys_json(data)
 
 
@@ -177,6 +225,46 @@ GPAC_ACTUALS_STATUSES = (
     "Partially Collected",
     "Fully Collected",
     "Overdue",
+)
+
+GCAL_SYNC_STATUSES = (
+    "Not Synced",
+    "Pending",
+    "Synced",
+    "Failed",
+    "Deleted",
+)
+
+NOTE_DOMAINS = (
+    "WORK",
+    "PERSONAL",
+    "SALES_PIPELINE",
+    "ACTIVE_PROJECT",
+    "GENERAL",
+)
+
+NOTE_CATEGORIES = (
+    "Idea",
+    "Note",
+    "Strategy",
+    "Meeting Prep",
+    "Client Insight",
+    "Follow-up",
+    "Personal",
+    "Other",
+)
+
+DRIVE_ATTACHMENT_CATEGORIES = (
+    "MOM",
+    "Quotation",
+    "Concept Design",
+    "Technical Drawing",
+    "BOQ",
+    "LPO / Contract",
+    "Site Photo",
+    "Sample / Spec",
+    "Invoice / SOA",
+    "General",
 )
 
 STAGE_SYNONYM_MAP = {

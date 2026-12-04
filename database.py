@@ -69,6 +69,15 @@ def rebuild_fts_once(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: list[tuple[str, str]]) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if not existing:
+        return
+    for col_name, col_def in columns:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
 def init_db() -> None:
     with get_db() as conn:
         hist_cols = {r[1] for r in conn.execute("PRAGMA table_info(engagement_history)").fetchall()}
@@ -111,6 +120,8 @@ def init_db() -> None:
             advance_collected INTEGER DEFAULT 0,
             progress_payment_collected INTEGER DEFAULT 0,
             final_payment_collected INTEGER DEFAULT 0,
+            drive_folder_id TEXT,
+            drive_folder_url TEXT,
             date_added DATE DEFAULT (DATE('now')),
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
@@ -137,6 +148,8 @@ def init_db() -> None:
             content TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'Pending',
             due_date DATE,
+            gcal_event_id TEXT,
+            gcal_sync_status TEXT,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             completed_at DATETIME
         );
@@ -156,6 +169,8 @@ def init_db() -> None:
             postpone_reason TEXT,
             mom_summary TEXT,
             mom_json TEXT,
+            gcal_event_id TEXT,
+            gcal_sync_status TEXT,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             completed_at DATETIME
         );
@@ -254,6 +269,49 @@ def init_db() -> None:
             notes TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS notes_ideas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain TEXT NOT NULL DEFAULT 'WORK',
+            is_personal INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL DEFAULT 'Note',
+            title TEXT NOT NULL,
+            body_md TEXT DEFAULT '',
+            tags TEXT DEFAULT '',
+            engagement_id INTEGER REFERENCES engagements(id) ON DELETE SET NULL,
+            gpac_activity_id TEXT REFERENCES gpac_activities(activity_id) ON DELETE SET NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS meeting_minutes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gpac_activity_id TEXT REFERENCES gpac_activities(activity_id) ON DELETE SET NULL,
+            engagement_id INTEGER REFERENCES engagements(id) ON DELETE SET NULL,
+            appointment_id INTEGER REFERENCES appointments(id) ON DELETE SET NULL,
+            meeting_date DATE DEFAULT (DATE('now')),
+            client_name TEXT NOT NULL DEFAULT 'Unassigned',
+            attendees TEXT DEFAULT '',
+            summary_md TEXT DEFAULT '',
+            decisions_md TEXT DEFAULT '',
+            action_items_json TEXT DEFAULT '[]',
+            drive_doc_url TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS drive_attachments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            drive_file_id TEXT,
+            drive_folder_id TEXT,
+            drive_url TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            category TEXT DEFAULT 'General',
+            engagement_id INTEGER REFERENCES engagements(id) ON DELETE SET NULL,
+            gpac_activity_id TEXT REFERENCES gpac_activities(activity_id) ON DELETE SET NULL,
+            mom_id INTEGER REFERENCES meeting_minutes(id) ON DELETE SET NULL,
+            notes TEXT DEFAULT '',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
         -- High-speed B-Tree Indexes for sub-millisecond filtering
         CREATE INDEX IF NOT EXISTS idx_items_status_personal ON items(is_personal, status, due_date);
         CREATE INDEX IF NOT EXISTS idx_items_stk ON items(stakeholder_id);
@@ -264,6 +322,38 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_col_date ON gpac_collections(followup_date);
         CREATE INDEX IF NOT EXISTS idx_mkt_date ON gpac_marketing(log_date);
         CREATE INDEX IF NOT EXISTS idx_ord_date ON gpac_sales_actuals(log_date);
+        """)
+
+        # Idempotent column migrations for existing live databases
+        _ensure_columns(conn, "items", [
+            ("gcal_event_id", "TEXT"),
+            ("gcal_sync_status", "TEXT"),
+        ])
+        _ensure_columns(conn, "appointments", [
+            ("gcal_event_id", "TEXT"),
+            ("gcal_sync_status", "TEXT"),
+        ])
+        _ensure_columns(conn, "engagements", [
+            ("drive_folder_id", "TEXT"),
+            ("drive_folder_url", "TEXT"),
+        ])
+
+        # Indexes on newly added columns and tables (run after ALTER TABLE migrations)
+        conn.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_items_gcal_event ON items(gcal_event_id);
+        CREATE INDEX IF NOT EXISTS idx_appt_gcal_event ON appointments(gcal_event_id);
+        CREATE INDEX IF NOT EXISTS idx_eng_drive_folder ON engagements(drive_folder_id);
+        CREATE INDEX IF NOT EXISTS idx_notes_domain_personal ON notes_ideas(domain, is_personal, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_notes_eng ON notes_ideas(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_notes_act ON notes_ideas(gpac_activity_id);
+        CREATE INDEX IF NOT EXISTS idx_mom_act ON meeting_minutes(gpac_activity_id);
+        CREATE INDEX IF NOT EXISTS idx_mom_eng ON meeting_minutes(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_mom_appt ON meeting_minutes(appointment_id);
+        CREATE INDEX IF NOT EXISTS idx_mom_date ON meeting_minutes(meeting_date);
+        CREATE INDEX IF NOT EXISTS idx_drive_att_file ON drive_attachments(drive_file_id);
+        CREATE INDEX IF NOT EXISTS idx_drive_att_eng ON drive_attachments(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_drive_att_act ON drive_attachments(gpac_activity_id);
+        CREATE INDEX IF NOT EXISTS idx_drive_att_mom ON drive_attachments(mom_id);
         """)
 
         default_counters = [
