@@ -1,0 +1,1396 @@
+﻿# -*- coding: utf-8 -*-
+"""
+MODULE 5: exec_app.py — FastAPI Web Server, Earthy Olive/Saddle UI, Filtered Spotlight Cards & GPAC Weekly Dashboard
+Bound strictly to Port 8002 | Text-Only Lean Architecture (<50 MB RAM) | PRG Double-Entry Prevention | Strict Token Gate
+"""
+import os
+import io
+import csv
+import time
+import json
+import html
+import hmac
+import urllib.parse
+import subprocess
+from datetime import date
+from typing import Optional
+
+import uvicorn
+from fastapi import FastAPI, Request, Form, HTTPException, status
+from fastapi.responses import HTMLResponse, Response, JSONResponse, RedirectResponse
+
+from config import (
+    APP_PORT, SALESPERSON,
+    STAKEHOLDER_LAYERS, SALES_STAGES, PROJECT_PHASES,
+    PARALLEL_STATUSES, GPAC_ACTIVITY_TYPES, get_gemini_api_key, save_gemini_api_key
+)
+from database import get_db, init_db
+from tools import (
+    clean_person_query, upsert_stakeholder, upsert_engagement,
+    manage_project_status, delete_opportunity, deduplicate_opportunities,
+    audit_project_portfolio, purge_ghost_stakeholders,
+    add_item, update_item_status, log_gpac_entry,
+    schedule_appointment, postpone_appointment,
+    conclude_appointment_with_mom, format_shareable_mom, generate_ics_invite
+)
+from agent_engine import get_db_counts, get_gpac_weekly_stats, run_conversable_agent
+
+# HARD-LOCKED ACCESS CONTROL: Ignores stale environment variables and invalidates old cookies
+ACCESS_TOKEN = "2321-thambi-0311"
+COOKIE_NAME = "exec_auth_token_v3"
+
+app = FastAPI(title="800Retail Multi-Agent Executive Console v3.4", docs_url=None, redoc_url=None)
+init_db()
+
+# Store the latest banner message in memory for Post/Redirect/Get (PRG) so browser refresh never double-posts
+_LAST_BANNER_MSG: str = ""
+
+
+def pop_flash_banner(explicit_msg: str = "") -> str:
+    global _LAST_BANNER_MSG
+    if explicit_msg:
+        return explicit_msg
+    msg = _LAST_BANNER_MSG
+    _LAST_BANNER_MSG = ""
+    return msg
+
+
+def set_flash_banner(msg: str) -> None:
+    global _LAST_BANNER_MSG
+    _LAST_BANNER_MSG = msg or ""
+
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>800Retail Executive Console — Login</title>
+<style>
+body { background:#2F3829; color:#F2EFE9; font-family:system-ui,-apple-system,sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; padding:1rem; }
+.login-card { background:#414A37; border:1px solid #606849; padding:2rem; border-radius:10px; width:100%; max-width:360px; box-shadow:0 8px 24px rgba(0,0,0,0.35); }
+h2 { margin:0 0 1rem 0; font-size:1.2rem; color:#C2C5B2; }
+input { width:100%; box-sizing:border-box; padding:.7rem; margin-bottom:1rem; border-radius:6px; border:1px solid #606849; background:#232A1E; color:#F2EFE9; }
+button { width:100%; padding:.7rem; background:#794A24; color:#F2EFE9; border:1px solid #936338; border-radius:6px; font-weight:700; cursor:pointer; }
+button:hover { background:#936338; }
+</style></head><body>
+<form class="login-card" method="POST" action="/login">
+  <h2>🔒 800Retail Executive Console v3.4</h2>
+  <input type="password" name="token" placeholder="Enter Secret Access Token..." required autofocus>
+  <button type="submit">Unlock Console</button>
+</form></body></html>"""
+
+
+def is_authenticated(request: Request, form_token: str = "") -> bool:
+    if not ACCESS_TOKEN:
+        return False
+
+    # 1. If a query token is explicitly present in the URL, it MUST match ACCESS_TOKEN.
+    #    Prevents wrong tokens (e.g., ?token=alpha_wolf_123) from bypassing via a cached cookie.
+    if "token" in request.query_params:
+        query_token = request.query_params.get("token", "").strip()
+        return hmac.compare_digest(query_token, ACCESS_TOKEN)
+
+    # 2. If a form token is explicitly submitted, it MUST match ACCESS_TOKEN.
+    if form_token:
+        return hmac.compare_digest(form_token.strip(), ACCESS_TOKEN)
+
+    # 3. Check Authorization Bearer header (used by AJAX item toggle)
+    header_auth = request.headers.get("Authorization", "").strip()
+    if header_auth.startswith("Bearer "):
+        bearer_token = header_auth.replace("Bearer ", "", 1).strip()
+        return hmac.compare_digest(bearer_token, ACCESS_TOKEN)
+
+    # 4. Fall back to the signed HttpOnly session cookie (only when no URL/form token was supplied)
+    cookie_token = request.cookies.get(COOKIE_NAME, "").strip()
+    if cookie_token and hmac.compare_digest(cookie_token, ACCESS_TOKEN):
+        return True
+
+    return False
+
+
+def require_auth(request: Request, form_token: str = ""):
+    if not is_authenticated(request, form_token=form_token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing access token"
+        )
+
+
+def attach_auth_cookie(resp: Response) -> Response:
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=ACCESS_TOKEN,
+        max_age=14 * 86400,
+        path="/",
+        httponly=True,
+        samesite="lax"
+    )
+    return resp
+
+
+def redirect_to_tab(tab: str, msg: str = "", extra_query: str = "") -> Response:
+    """PRG (Post/Redirect/Get) helper: prevents duplicate submissions on mobile pull-to-refresh or F5."""
+    if msg:
+        set_flash_banner(msg)
+    q_sfx = f"&{extra_query.lstrip('&')}" if extra_query else ""
+    resp = RedirectResponse(url=f"/?tab={tab}&token={ACCESS_TOKEN}{q_sfx}", status_code=status.HTTP_303_SEE_OTHER)
+    return attach_auth_cookie(resp)
+
+
+@app.middleware("http")
+async def strict_auth_gate_middleware(request: Request, call_next):
+    path = request.url.path
+    # Allow login form submission and logout to reach their handlers directly
+    if (path == "/login" and request.method == "POST") or path == "/logout":
+        return await call_next(request)
+
+    # If ?token= is in the URL and does NOT match ACCESS_TOKEN, block immediately and wipe cookies
+    if "token" in request.query_params:
+        q_tok = request.query_params.get("token", "").strip()
+        if not hmac.compare_digest(q_tok, ACCESS_TOKEN):
+            resp = HTMLResponse(
+                LOGIN_HTML.replace("Unlock Console", "Invalid Token — Access Denied"),
+                status_code=status.HTTP_401_UNAUTHORIZED
+            )
+            resp.delete_cookie(COOKIE_NAME, path="/")
+            resp.delete_cookie("exec_auth_token", path="/")
+            return resp
+
+    # Block any unauthenticated GET request across the entire application
+    if request.method == "GET" and not is_authenticated(request):
+        resp = HTMLResponse(LOGIN_HTML, status_code=status.HTTP_401_UNAUTHORIZED)
+        resp.delete_cookie(COOKIE_NAME, path="/")
+        resp.delete_cookie("exec_auth_token", path="/")
+        return resp
+
+    return await call_next(request)
+
+
+@app.post("/login")
+def login_submit(token: str = Form(...)):
+    if not hmac.compare_digest(token.strip(), ACCESS_TOKEN):
+        resp = HTMLResponse(
+            LOGIN_HTML.replace("Unlock Console", "Invalid Token — Retry"),
+            status_code=status.HTTP_401_UNAUTHORIZED
+        )
+        resp.delete_cookie(COOKIE_NAME, path="/")
+        resp.delete_cookie("exec_auth_token", path="/")
+        return resp
+    return redirect_to_tab("entry")
+
+
+@app.get("/logout")
+def logout_session():
+    resp = HTMLResponse(LOGIN_HTML, status_code=status.HTTP_200_OK)
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    resp.delete_cookie("exec_auth_token", path="/")
+    return resp
+
+
+def generate_morning_stakeholder_reminders() -> list[dict]:
+    today_str = date.today().isoformat()
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT i.id, i.tag, i.content, i.target_layer, i.due_date,
+                   COALESCE(s.name, 'Mohammed') AS stk_name,
+                   e.code AS eng_code, e.client_name
+            FROM items i
+            LEFT JOIN stakeholders s ON i.stakeholder_id = s.id
+            LEFT JOIN engagements e ON i.engagement_id = e.id
+            WHERE i.status = 'Pending' AND i.is_personal = 0
+            ORDER BY stk_name ASC, COALESCE(i.due_date, '9999-12-31') ASC, i.id ASC
+        """).fetchall()
+
+    grouped: dict[tuple[str, str], list] = {}
+    for r in rows:
+        key = (r["stk_name"], r["target_layer"] or "Management")
+        grouped.setdefault(key, []).append(r)
+
+    cards = []
+    for (stk_name, lyr), items in grouped.items():
+        msg_lines = [f"Good morning {stk_name},", f"Here is your pending 800Retail action list for today ({today_str}):"]
+        for idx, it in enumerate(items, 1):
+            proj_tag = f"[{it['eng_code']} {it['client_name']}] " if it["eng_code"] else ""
+            due_tag = f" (Due: {it['due_date']})" if it["due_date"] else ""
+            msg_lines.append(f"{idx}. #{it['id']} [{it['tag']}] {proj_tag}{it['content']}{due_tag}")
+        msg_lines.append("\nPlease share an update once completed. — Mohammed")
+        full_txt = "\n".join(msg_lines)
+        wa_link = f"https://wa.me/?text={urllib.parse.quote(full_txt)}"
+        cards.append({
+            "stakeholder": stk_name,
+            "layer": lyr,
+            "count": len(items),
+            "whatsapp_text": full_txt,
+            "wa_link": wa_link,
+        })
+    return cards
+
+
+def generate_eod_bundle(target_date: Optional[str] = None) -> dict:
+    """
+    100% GPAC Google Sheets Compatible 5-Tab Export Bundle.
+    STRICT ISOLATION: Queries ONLY the 5 `gpac_*` tables. Internal `items` (Tasks/Discussions)
+    and Personal items NEVER enter the GPAC export.
+    """
+    dt = target_date or date.today().isoformat()
+    tabs_spec = [
+        ("Pipeline", "SELECT opportunity_id, date_added, salesperson, client, project, sector, stage, value_aed, probability, weighted_value, expected_close, next_action, next_action_date, status, notes FROM gpac_pipeline_logs", "date_added"),
+        ("Activities", "SELECT activity_id, log_date, salesperson, client, activity_type, purpose_result, opportunity_id, count, quality_score, next_action, next_action_date, notes FROM gpac_activities", "log_date"),
+        ("Sales Actuals", "SELECT order_id, log_date, salesperson, client, project, sector, order_value_aed, gross_margin_pct, collected_amount_aed, outstanding_amount_aed, collection_status FROM gpac_sales_actuals", "log_date"),
+        ("Collection", "SELECT collection_id, followup_date, salesperson, client, order_invoice_id, amount_due_aed, amount_received_aed, followup_type, followup_result, next_action, next_followup_date, status, notes FROM gpac_collections", "followup_date"),
+        ("Marketing", "SELECT marketing_id, log_date, salesperson, marketing_type, channel_platform, description_content, reach_audience, engagement, count, related_opportunity, next_action, notes FROM gpac_marketing", "log_date"),
+    ]
+    json_payload = {}
+    with get_db() as conn:
+        for tab_name, base_query, date_col in tabs_spec:
+            if dt.upper() == "ALL":
+                rows = conn.execute(f"{base_query} ORDER BY 1 DESC").fetchall()
+            else:
+                rows = conn.execute(f"{base_query} WHERE {date_col} = ? ORDER BY 1 ASC", (dt,)).fetchall()
+            json_payload[tab_name] = [[str(cell if cell is not None else "") for cell in r] for r in rows]
+    return {"date": dt, "json_str": json.dumps(json_payload, indent=2)}
+
+
+@app.post("/api/save-api-key")
+def handle_save_api_key(request: Request, gemini_key: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    save_gemini_api_key(gemini_key)
+    masked = (gemini_key[:6] + "..." + gemini_key[-4:]) if len(gemini_key) > 10 else "Cleared/Empty"
+    return redirect_to_tab("entry", f"🔑 Saved GEMINI_API_KEY ({masked}) to api_keys.json.")
+
+
+@app.post("/api/entry")
+def handle_entry(request: Request, prompt: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    reply = run_conversable_agent(prompt)
+    return redirect_to_tab("entry", reply)
+
+
+@app.post("/api/project-audit")
+def handle_project_audit(request: Request, tab: str = Form("entry"), token: str = Form("")):
+    require_auth(request, form_token=token)
+    report = audit_project_portfolio()
+    return redirect_to_tab(tab, report)
+
+
+@app.post("/api/purge-ghost-stakeholders")
+def handle_purge_ghosts(request: Request, tab: str = Form("entry"), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = purge_ghost_stakeholders()
+    return redirect_to_tab(tab, msg)
+
+
+@app.post("/api/gpac-manual-log")
+def handle_gpac_manual_log(
+    request: Request,
+    target_tab: str = Form("Activities"),
+    client_name: str = Form(...),
+    activity_or_type: str = Form("Client Meeting"),
+    summary_or_result: str = Form(...),
+    amount_aed: float = Form(0.0),
+    amount_received_aed: float = Form(0.0),
+    opportunity_id: str = Form(""),
+    next_action: str = Form(""),
+    next_action_date: str = Form(""),
+    return_tab: str = Form("gpac"),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    msg = log_gpac_entry(
+        target_tab=target_tab,
+        client_name=client_name,
+        activity_or_type=activity_or_type,
+        summary_or_result=summary_or_result,
+        amount_aed=amount_aed,
+        amount_received_aed=amount_received_aed,
+        opportunity_id=opportunity_id,
+        next_action=next_action,
+        next_action_date=next_action_date
+    )
+    return redirect_to_tab(return_tab, msg)
+
+
+@app.post("/api/ajax/item-toggle")
+async def ajax_item_toggle(request: Request):
+    require_auth(request)
+    data = await request.json()
+    item_id = int(data.get("item_id", 0))
+    with get_db() as conn:
+        row = conn.execute("SELECT status FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            return JSONResponse({"ok": False}, status_code=404)
+        next_status = "Completed" if row["status"] == "Pending" else "Pending"
+    msg = update_item_status(item_id, new_status=next_status)
+    return JSONResponse({"ok": True, "item_id": item_id, "new_status": next_status, "message": msg})
+
+
+@app.post("/api/add-stakeholder")
+def handle_add_stakeholder(request: Request, name: str = Form(...), layer: str = Form(...), organization: str = Form(""), linked_engagement_code: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = upsert_stakeholder(name=name, layer=layer, organization=organization, linked_engagement_code=linked_engagement_code)
+    return redirect_to_tab("entry", msg)
+
+
+@app.post("/api/item-edit")
+def handle_item_edit(
+    request: Request,
+    item_id: int = Form(...),
+    content: str = Form(...),
+    due_date: str = Form(""),
+    stakeholder_name: str = Form(""),
+    tab: str = Form("retrieval"),
+    stakeholder_q: str = Form(""),
+    project_q: str = Form(""),
+    layer_q: str = Form(""),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    msg = update_item_status(item_id=item_id, new_status=None, new_content=content.strip(), new_due_date=due_date.strip(), new_stakeholder_name=stakeholder_name.strip() or None)
+    q_extra = f"stakeholder_q={urllib.parse.quote(stakeholder_q)}&project_q={urllib.parse.quote(project_q)}&layer_q={urllib.parse.quote(layer_q)}"
+    return redirect_to_tab(tab, msg, extra_query=q_extra)
+
+
+@app.post("/api/item-delete")
+def handle_item_delete(
+    request: Request,
+    item_id: int = Form(...),
+    tab: str = Form("retrieval"),
+    stakeholder_q: str = Form(""),
+    project_q: str = Form(""),
+    layer_q: str = Form(""),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    with get_db() as conn:
+        conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+    q_extra = f"stakeholder_q={urllib.parse.quote(stakeholder_q)}&project_q={urllib.parse.quote(project_q)}&layer_q={urllib.parse.quote(layer_q)}"
+    return redirect_to_tab(tab, f"🗑️ Deleted Item #{item_id}.", extra_query=q_extra)
+
+
+@app.post("/api/personal-add")
+def handle_personal_add(request: Request, content: str = Form(...), due_date: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = add_item(content=content, tag="Todo/Task", is_personal=True, due_date=due_date or None)
+    return redirect_to_tab("personal", msg)
+
+
+@app.post("/api/pipeline-stage-update")
+def handle_pipeline_stage_update(
+    request: Request,
+    code: str = Form(...),
+    sales_stage: str = Form(...),
+    quoted_price: float = Form(0.0),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    target_dom = "ACTIVE_PROJECT" if sales_stage == "Converted to Project" else "SALES_PIPELINE"
+    msg = manage_project_status(
+        project_or_client_query=code,
+        new_sales_stage=sales_stage,
+        target_domain=target_dom,
+        quoted_value_aed=quoted_price
+    )
+    dest_tab = "projects" if target_dom == "ACTIVE_PROJECT" else "sales"
+    return redirect_to_tab(dest_tab, msg)
+
+
+@app.post("/api/opportunity-delete")
+def handle_opportunity_delete(request: Request, code: str = Form(...), return_tab: str = Form("sales"), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = delete_opportunity(code)
+    return redirect_to_tab(return_tab, msg)
+
+
+@app.post("/api/opportunity-deduplicate")
+def handle_opportunity_deduplicate(request: Request, return_tab: str = Form("sales"), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = deduplicate_opportunities()
+    return redirect_to_tab(return_tab, msg)
+
+
+@app.post("/api/project-update")
+def handle_project_update(
+    request: Request,
+    code: str = Form(...),
+    quoted_price: Optional[float] = Form(None),
+    tech_drawing_status: Optional[str] = Form(None),
+    sample_status: Optional[str] = Form(None),
+    project_phase: Optional[str] = Form(None),
+    adv: Optional[int] = Form(0),
+    prog: Optional[int] = Form(0),
+    fin: Optional[int] = Form(0),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    msg = manage_project_status(
+        project_or_client_query=code,
+        target_domain="ACTIVE_PROJECT",
+        quoted_value_aed=quoted_price,
+        project_phase=project_phase,
+        tech_drawing_status=tech_drawing_status,
+        sample_status=sample_status,
+        advance_collected=bool(adv),
+        progress_payment_collected=bool(prog),
+        final_payment_collected=bool(fin)
+    )
+    return redirect_to_tab("projects", msg)
+
+
+@app.post("/api/pipeline-mobilize")
+def handle_pipeline_mobilize(request: Request, code: str = Form(...), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = manage_project_status(
+        project_or_client_query=code,
+        new_sales_stage="Converted to Project",
+        target_domain="ACTIVE_PROJECT",
+        project_phase="Pre-Production (Tech & Samples)"
+    )
+    return redirect_to_tab("projects", msg)
+
+
+@app.post("/api/project-return-to-pipeline")
+def handle_project_return_to_pipeline(
+    request: Request,
+    code: str = Form(...),
+    return_stage: str = Form("Quotation & Negotiation"),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    msg = manage_project_status(
+        project_or_client_query=code,
+        new_sales_stage=return_stage,
+        target_domain="SALES_PIPELINE"
+    )
+    return redirect_to_tab("sales", msg)
+
+
+@app.post("/api/pipeline-upsert")
+def handle_pipeline_upsert(request: Request, code: str = Form("AUTO"), client_name: str = Form(...), title: str = Form(...), sector: str = Form("Hypermarket"), sales_stage: str = Form("Client Discussion"), quoted_price: float = Form(0.0), next_action: str = Form(""), next_action_date: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = upsert_engagement(code=code or "AUTO", title=title, client_name=client_name, sector=sector, sales_stage=sales_stage, quoted_price=quoted_price, next_action=next_action or None, next_action_date=next_action_date or None)
+    return redirect_to_tab("sales", msg)
+
+
+@app.post("/api/calendar-book")
+def handle_calendar_book(request: Request, title: str = Form(...), appt_date: str = Form(...), appt_time: str = Form("10:00"), appt_type: str = Form("Client Meeting"), client_name: str = Form(""), engagement_code: str = Form(""), location: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = schedule_appointment(title=title, appt_date=appt_date, appt_time=appt_time, appt_type=appt_type, client_name=client_name or None, engagement_code=engagement_code or None, location=location or None)
+    return redirect_to_tab("calendar", msg)
+
+
+@app.post("/api/calendar-postpone")
+def handle_calendar_postpone(request: Request, appt_id: int = Form(...), new_date: str = Form(...), new_time: str = Form("10:00"), reason: str = Form(""), token: str = Form("")):
+    require_auth(request, form_token=token)
+    msg = postpone_appointment(appt_id=appt_id, new_date=new_date, new_time=new_time, reason=reason or None)
+    return redirect_to_tab("calendar", msg)
+
+
+@app.post("/api/calendar-conclude")
+def handle_calendar_conclude(
+    request: Request,
+    appt_id: int = Form(...),
+    mom_input: str = Form(""),
+    auto_tasks: Optional[int] = Form(0),
+    token: str = Form("")
+):
+    require_auth(request, form_token=token)
+    msg = conclude_appointment_with_mom(
+        appt_id=appt_id,
+        mom_input=mom_input,
+        auto_allocate_tasks=bool(auto_tasks)
+    )
+    return redirect_to_tab("calendar", msg, extra_query=f"view_mom_id={appt_id}")
+
+
+@app.get("/api/export-mom")
+def export_mom_file(request: Request, appt_id: int):
+    require_auth(request)
+    return Response(content=format_shareable_mom(appt_id), media_type="text/plain; charset=utf-8", headers={"Content-Disposition": f"attachment; filename=MOM_CAL_{appt_id}.txt"})
+
+
+@app.get("/api/export-ics")
+def export_ics_file(request: Request, appt_id: int):
+    require_auth(request)
+    return Response(content=generate_ics_invite(appt_id), media_type="text/calendar; charset=utf-8", headers={"Content-Disposition": f"attachment; filename=800Retail_CAL_{appt_id}.ics"})
+
+
+@app.get("/api/export-gpac-csv")
+def export_gpac_csv(request: Request, table: str = "activities"):
+    require_auth(request)
+    queries = {
+        "pipeline": ("SELECT opportunity_id, date_added, salesperson, client, project, sector, stage, value_aed, probability, weighted_value, expected_close, next_action, next_action_date, status, notes FROM gpac_pipeline_logs ORDER BY opportunity_id DESC", "GPAC_Pipeline.csv"),
+        "activities": ("SELECT activity_id, log_date, salesperson, client, activity_type, purpose_result, opportunity_id, count, quality_score, next_action, next_action_date, notes FROM gpac_activities ORDER BY activity_id DESC", "GPAC_Activities.csv"),
+        "actuals": ("SELECT order_id, log_date, salesperson, client, project, sector, order_value_aed, gross_margin_pct, collected_amount_aed, outstanding_amount_aed, collection_status FROM gpac_sales_actuals ORDER BY order_id DESC", "GPAC_Sales_Actuals.csv"),
+        "collection": ("SELECT collection_id, followup_date, salesperson, client, order_invoice_id, amount_due_aed, amount_received_aed, followup_type, followup_result, next_action, next_followup_date, status, notes FROM gpac_collections ORDER BY collection_id DESC", "GPAC_Collection.csv"),
+        "marketing": ("SELECT marketing_id, log_date, salesperson, marketing_type, channel_platform, description_content, reach_audience, engagement, count, related_opportunity, next_action, notes FROM gpac_marketing ORDER BY marketing_id DESC", "GPAC_Marketing.csv"),
+    }
+    if table not in queries:
+        raise HTTPException(status_code=400, detail="Unknown GPAC table")
+    sql, filename = queries[table]
+    output = io.StringIO()
+    writer = csv.writer(output)
+    with get_db() as conn:
+        cur = conn.execute(sql)
+        if cur.description:
+            writer.writerow([c[0] for c in cur.description])
+        for r in cur.fetchall():
+            writer.writerow(list(r))
+    return Response(content=output.getvalue(), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(
+    request: Request,
+    tab: str = "entry",
+    show_gpac: int = 0,
+    gpac_date: str = "",
+    week_start: str = "",
+    show_reminders: int = 0,
+    view_mom_id: int = 0,
+    stakeholder_q: str = "",
+    project_q: str = "",
+    layer_q: str = "",
+    free_q: str = ""
+):
+    if not is_authenticated(request):
+        return HTMLResponse(LOGIN_HTML, status_code=status.HTTP_401_UNAUTHORIZED)
+    return attach_auth_cookie(render_dashboard(
+        tab=tab,
+        show_gpac=bool(show_gpac),
+        gpac_date=gpac_date,
+        week_start=week_start,
+        show_reminders=bool(show_reminders),
+        view_mom_id=view_mom_id,
+        stakeholder_q=stakeholder_q,
+        project_q=project_q,
+        layer_q=layer_q,
+        free_q=free_q
+    ))
+
+
+def render_dashboard(
+    tab: str = "entry",
+    banner_msg: str = "",
+    show_gpac: bool = False,
+    gpac_date: str = "",
+    week_start: str = "",
+    show_reminders: bool = False,
+    view_mom_id: int = 0,
+    stakeholder_q: str = "",
+    project_q: str = "",
+    layer_q: str = "",
+    free_q: str = ""
+) -> HTMLResponse:
+    tok = ACCESS_TOKEN
+    counts = get_db_counts()
+    today_str = date.today().isoformat()
+    active_key = get_gemini_api_key()
+    key_badge = f"🟢 Gemini Key Active ({active_key[:5]}...{active_key[-3:]})" if len(active_key) > 8 else "🟡 Local Deterministic Multi-Agent Router Active"
+    eff_banner = pop_flash_banner(banner_msg)
+
+    with get_db() as conn:
+        all_opps = conn.execute("SELECT code, client_name, title, domain, sales_stage, quoted_price FROM engagements ORDER BY code ASC").fetchall()
+        all_stks = conn.execute("SELECT id, name, layer, organization FROM stakeholders ORDER BY CASE WHEN layer='Client' THEN 2 ELSE 1 END, layer, name").fetchall()
+        opp_options = "<option value=''>-- Optional: Link to Project / Opportunity --</option>" + "".join([f"<option value='{o['code']}'>{o['code']} — {html.escape(o['client_name'])} ({html.escape(o['title'])})</option>" for o in all_opps])
+        layer_options = "".join([f"<option value='{l}'>{'Client (Customer Contact Person)' if l=='Client' else l}</option>" for l in STAKEHOLDER_LAYERS])
+
+        body_html = ""
+        # =====================================================================
+        # TAB 1: AGENTS CONSOLE + SINGLE-ENTRY GLASS BOX
+        # =====================================================================
+        if tab == "entry":
+            trace_rows = conn.execute("""
+                SELECT id, message, staged_actions_json, created_at
+                FROM agent_messages
+                WHERE role = 'assistant' AND staged_actions_json IS NOT NULL
+                ORDER BY id DESC LIMIT 2
+            """).fetchall()
+            trace_cards_list = []
+            for idx, tr in enumerate(trace_rows):
+                try:
+                    steps = json.loads(tr["staged_actions_json"] or "[]")
+                except Exception:
+                    steps = []
+                steps_li = "".join([
+                    f"<div style='padding:.35rem .55rem;border-left:3px solid #A88B67;background:#232A1E;margin-bottom:.3rem;font-size:.79rem;'>"
+                    f"<b style='color:#D4B483;'>{html.escape(s.get('stage','Step'))}:</b> {html.escape(s.get('detail',''))}</div>"
+                    for s in steps
+                ])
+                open_attr = "open" if idx == 0 else ""
+                label_tag = "Latest Entry Feedback" if idx == 0 else "Previous Entry"
+                trace_cards_list.append(
+                    f"<details style='margin-bottom:.45rem;border:1px solid #606849;border-radius:6px;padding:.5rem .7rem;background:#2F3829;' {open_attr}>"
+                    f"<summary style='cursor:pointer;font-weight:700;color:#F2EFE9;font-size:.82rem;'>"
+                    f"🔬 {label_tag} (#{tr['id']} at {tr['created_at'][11:19]})</summary>"
+                    f"<div style='margin-top:.45rem;'>{steps_li}</div></details>"
+                )
+            trace_box_html = "".join(trace_cards_list) or "<p style='color:#9BA482;font-size:.82rem;margin:0;'>Submit an entry above to see the instant Glass-Box Execution Trace.</p>"
+
+            recent_hist = conn.execute("SELECT code, field_changed, old_value, new_value, changed_at FROM engagement_history ORDER BY id DESC LIMIT 5").fetchall()
+            hist_rows = "".join([
+                f"<tr><td><b>{h['code']}</b></td><td>{h['field_changed']}</td><td>{html.escape(str(h['old_value']))} → <b>{html.escape(str(h['new_value']))}</b></td><td>{h['changed_at'][:16]}</td></tr>"
+                for h in recent_hist
+            ]) or "<tr><td colspan='4'>No project status transitions logged yet.</td></tr>"
+
+            body_html = f"""
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem;">
+                <h3 style="margin:0;color:#D4B483;">🧭 AdminOrchestrator + 4 Specialist Sub-Agents (Text-Only Fast Engine)</h3>
+                <details style="font-size:.78rem;">
+                  <summary style="cursor:pointer;color:#C2C5B2;font-weight:600;">{key_badge} (Configure Key)</summary>
+                  <form method="POST" action="/api/save-api-key" style="display:flex;gap:.4rem;margin-top:.4rem;">
+                    <input type="hidden" name="token" value="{tok}">
+                    <input type="password" name="gemini_key" placeholder="Paste AIzaSy... Gemini API Key" style="min-width:240px;">
+                    <button type="submit" class="btn-sm">Save Key</button>
+                  </form>
+                </details>
+              </div>
+              <form id="entry-form" method="POST" action="/api/entry" onsubmit="const b=document.getElementById('submit-btn');b.disabled=true;b.innerText='⏳ Routing & Saving...';">
+                <input type="hidden" name="token" value="{tok}">
+                <textarea id="dictation-input" class="dictation-box" name="prompt" rows="4" required autofocus
+                  placeholder="Type or dictate text commands — field clears automatically after submission:&#10;• ProjectStatusAgent: 'Change AD Coops to Layout stage for 48000 AED' or 'Move Wanzl back to pipeline'&#10;• TaskStakeholderAgent (Fuzzy Roster Guard): 'Ask Ashwin to revise Wanzl layout by tomorrow'&#10;• GPACAgent: 'Collected cheque 25000 AED from Wanzl' or 'Visited Dalma Mall for Pop Up Kiosks'"></textarea>
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.6rem;">
+                  <div style="display:flex;gap:.45rem;flex-wrap:wrap;align-items:center;">
+                    <button type="submit" id="submit-btn" class="btn-exec">🚀 Dispatch to Multi-Agent Engine</button>
+                    <button type="button" class="btn-secondary" onclick="const d=document.getElementById('dictation-input');d.value='';d.focus();">Clear Text</button>
+                  </div>
+                  <div style="display:flex;gap:.45rem;flex-wrap:wrap;">
+                    <a href="/?tab=retrieval&show_reminders=1&token={tok}" class="btn-agenda">📲 Free WhatsApp Reminders</a>
+                    <a href="/?tab=gpac&token={tok}" class="btn-gpac">📈 GPAC Weekly Dashboard</a>
+                  </div>
+                </div>
+              </form>
+              <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.65rem;">
+                <form method="POST" action="/api/project-audit" style="margin:0;">
+                  <input type="hidden" name="token" value="{tok}"><input type="hidden" name="tab" value="entry">
+                  <button type="submit" class="btn-secondary">📊 Run Portfolio Health Audit</button>
+                </form>
+                <form method="POST" action="/api/purge-ghost-stakeholders" style="margin:0;">
+                  <input type="hidden" name="token" value="{tok}"><input type="hidden" name="tab" value="entry">
+                  <button type="submit" class="btn-secondary">🧹 Purge Misspelled Ghost Stakeholders</button>
+                </form>
+                <form method="POST" action="/api/opportunity-deduplicate" style="margin:0;">
+                  <input type="hidden" name="token" value="{tok}"><input type="hidden" name="return_tab" value="entry">
+                  <button type="submit" class="btn-secondary">🔄 Deduplicate Double Opportunities</button>
+                </form>
+              </div>
+            </div>
+            <div class="card">
+              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">🔬 Glass-Box Feedback (Latest Entry Only)</h4>
+              {trace_box_html}
+            </div>
+            <div class="card">
+              <details>
+                <summary style="cursor:pointer;font-weight:700;color:#C2C5B2;">👤 Manual Stakeholder Registration (Closed-Roster Admin)</summary>
+                <form method="POST" action="/api/add-stakeholder" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.5rem;margin-top:.65rem;">
+                  <input type="hidden" name="token" value="{tok}">
+                  <input type="text" name="name" placeholder="Colleague / Client Name" required>
+                  <select name="layer">{layer_options}</select>
+                  <select name="linked_engagement_code">{opp_options}</select>
+                  <input type="text" name="organization" placeholder="Role / Company Note">
+                  <button type="submit" class="btn-exec">+ Register Stakeholder</button>
+                </form>
+              </details>
+            </div>
+            <div class="card">
+              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">🏗️ Latest ProjectStatusAgent Stage, Domain & Value Audit Trail</h4>
+              <table class="resp-table"><thead><tr><th>Project</th><th>Field Modified</th><th>Transition</th><th>Timestamp</th></tr></thead>
+              <tbody>{hist_rows}</tbody></table>
+            </div>"""
+
+        # =====================================================================
+        # TAB 2: SEARCHABLE STAKEHOLDER AGENDA & APPEALING FILTERED DOSSIER CARDS
+        # =====================================================================
+        elif tab == "retrieval":
+            stk_datalist_opts = "".join([
+                f"<option value='{html.escape(s['name'])}'>{html.escape(s['name'])} — {s['layer']} ({html.escape(s['organization'] or '')})</option>"
+                for s in all_stks
+            ])
+            proj_opts = "<option value=''>-- All Projects / Customers --</option>" + "".join([
+                f"<option value='{o['code']}' {'selected' if project_q.upper()==o['code'].upper() else ''}>{o['code']} — {html.escape(o['client_name'])} ({html.escape(o['title'])})</option>"
+                for o in all_opps
+            ])
+            lyr_opts = "<option value=''>-- All 9 Department Layers --</option>" + "".join([
+                f"<option value='{l}' {'selected' if layer_q==l else ''}>{l}</option>"
+                for l in STAKEHOLDER_LAYERS
+            ])
+
+            active_stk_chips = conn.execute("""
+                SELECT COALESCE(s.name, 'Mohammed') AS sname, COUNT(*) AS cnt
+                FROM items i LEFT JOIN stakeholders s ON i.stakeholder_id = s.id
+                WHERE i.is_personal = 0 AND i.status = 'Pending'
+                GROUP BY sname ORDER BY cnt DESC LIMIT 12
+            """).fetchall()
+            quick_chips_html = "".join([
+                f"<a href='/?tab=retrieval&stakeholder_q={urllib.parse.quote(r['sname'])}&token={tok}' "
+                f"class='pill {'active' if stakeholder_q.lower()==r['sname'].lower() else ''}'>@{html.escape(r['sname'])} ({r['cnt']})</a>"
+                for r in active_stk_chips
+            ])
+
+            reminders_block_html = ""
+            if show_reminders:
+                cards_ui = "".join([
+                    f"""<div style="background:#232A1E;border:1px solid #606849;border-radius:8px;padding:.8rem;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.35rem;margin-bottom:.4rem;">
+                        <strong>@{html.escape(rc['stakeholder'])} <small style="color:#D4B483;">[{rc['layer']}] ({rc['count']})</small></strong>
+                        <div style="display:flex;gap:.3rem;">
+                          <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('wa-rem-{idx}').innerText);this.innerText='✅ Copied!';">📋 Copy</button>
+                          <a href="{rc['wa_link']}" target="_blank" class="pill active">💬 WhatsApp</a>
+                        </div>
+                      </div>
+                      <pre id="wa-rem-{idx}" class="codeblock" style="max-height:135px;font-size:.78rem;">{html.escape(rc['whatsapp_text'])}</pre>
+                    </div>"""
+                    for idx, rc in enumerate(generate_morning_stakeholder_reminders())
+                ])
+                reminders_block_html = f"<div class='card'><h3>📲 Morning Stakeholder WhatsApp Reminders</h3><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:.75rem;'>{cards_ui or '<p>No pending tasks.</p>'}</div></div>"
+
+            sql = """
+                SELECT i.*, COALESCE(s.name, 'Mohammed') AS stk_name,
+                       e.code AS eng_code, e.client_name, e.title AS eng_title,
+                       e.sales_stage, e.quoted_price, e.domain
+                FROM items i
+                LEFT JOIN stakeholders s ON i.stakeholder_id = s.id
+                LEFT JOIN engagements e ON i.engagement_id = e.id
+                WHERE i.is_personal = 0
+            """
+            params = []
+            if stakeholder_q:
+                clean_s = clean_person_query(stakeholder_q)
+                sql += " AND (LOWER(s.name) LIKE LOWER(?) OR LOWER(i.content) LIKE LOWER(?))"
+                params.extend([f"%{clean_s}%", f"%{clean_s}%"])
+            if project_q:
+                sql += " AND (UPPER(e.code) = UPPER(?) OR LOWER(e.client_name) LIKE LOWER(?))"
+                params.extend([project_q.strip(), f"%{project_q.strip()}%"])
+            if layer_q:
+                sql += " AND i.target_layer = ?"
+                params.append(layer_q)
+            if free_q:
+                if free_q.strip().upper() == "DUE_TODAY":
+                    sql += " AND i.due_date IS NOT NULL AND i.due_date <= ? AND i.status = 'Pending'"
+                    params.append(today_str)
+                else:
+                    sql += " AND (LOWER(i.content) LIKE LOWER(?) OR LOWER(s.name) LIKE LOWER(?) OR LOWER(e.client_name) LIKE LOWER(?))"
+                    params.extend([f"%{free_q}%", f"%{free_q}%", f"%{free_q}%"])
+            sql += " ORDER BY CASE WHEN i.status = 'Pending' THEN 0 ELSE 1 END, COALESCE(i.due_date, '9999-12-31') ASC, i.id DESC LIMIT 100"
+            ret_items = conn.execute(sql, params).fetchall()
+
+            total_cnt = len(ret_items)
+            pending_items = [it for it in ret_items if it["status"] == "Pending"]
+            done_cnt = total_cnt - len(pending_items)
+            overdue_cnt = sum(1 for it in pending_items if it["due_date"] and it["due_date"] < today_str)
+            due_today_cnt = sum(1 for it in pending_items if it["due_date"] == today_str)
+            pct_done = int(round((done_cnt / total_cnt) * 100)) if total_cnt > 0 else 0
+
+            filter_title_parts = []
+            if stakeholder_q:
+                filter_title_parts.append(f"Stakeholder: @{stakeholder_q}")
+            if project_q:
+                filter_title_parts.append(f"Project: {project_q}")
+            if layer_q:
+                filter_title_parts.append(f"Layer: {layer_q}")
+            if free_q:
+                filter_title_parts.append(f"Search: {free_q}")
+            filter_label = " | ".join(filter_title_parts) if filter_title_parts else "All Business Tasks & Discussions"
+
+            wa_filter_lines = [f"📋 *800Retail Action Dossier ({filter_label} — {today_str})*"]
+            for idx, it in enumerate(pending_items, 1):
+                p_str = f"[{it['eng_code']} {it['client_name']}] " if it["eng_code"] else ""
+                d_str = f" (Due: {it['due_date']})" if it["due_date"] else ""
+                wa_filter_lines.append(f"{idx}. #{it['id']} @{it['stk_name']}: {p_str}{it['content']}{d_str}")
+            wa_filter_text = "\n".join(wa_filter_lines)
+
+            proj_context_strip = ""
+            if project_q:
+                p_match = conn.execute("SELECT * FROM engagements WHERE UPPER(code) = UPPER(?)", (project_q.strip(),)).fetchone()
+                if p_match:
+                    proj_context_strip = f"""
+                    <div style="margin-top:.65rem;padding:.65rem .85rem;background:#232A1E;border:1px solid #936338;border-radius:8px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
+                      <div>
+                        <strong style="color:#D4B483;font-size:.95rem;">🏗️ {html.escape(p_match['code'])} — {html.escape(p_match['client_name'])} ({html.escape(p_match['title'])})</strong><br>
+                        <small style="color:#C2C5B2;">Domain: <b>{p_match['domain']}</b> | Stage: <b>{p_match['sales_stage']}</b> [GPAC: {p_match['gpac_stage']}] | Phase: <b>{p_match['project_phase'] or 'Pipeline'}</b></small>
+                      </div>
+                      <div style="text-align:right;">
+                        <span style="font-size:1.05rem;font-weight:800;color:#F2EFE9;">AED {float(p_match['quoted_price'] or 0):,.0f}</span><br>
+                        <small style="color:#9BA482;">Tech: {p_match['tech_drawing_status']} | Sample: {p_match['sample_status']}</small>
+                      </div>
+                    </div>"""
+
+            task_cards_list = []
+            for it in ret_items:
+                is_done = it["status"] == "Completed"
+                due_val = it["due_date"] or ""
+                if is_done:
+                    border_col = "#606849"
+                    urg_badge = "<span class='badge' style='background:#414A37;color:#9BA482;'>✅ Completed</span>"
+                    card_opacity = "opacity:0.68;"
+                elif due_val and due_val < today_str:
+                    border_col = "#936338"
+                    urg_badge = f"<span class='badge' style='background:#794A24;color:#F2EFE9;'>🔥 Overdue ({due_val})</span>"
+                    card_opacity = ""
+                elif due_val == today_str:
+                    border_col = "#A88B67"
+                    urg_badge = f"<span class='badge' style='background:#936338;color:#F2EFE9;'>⚡ Due Today ({due_val})</span>"
+                    card_opacity = ""
+                elif due_val:
+                    border_col = "#606849"
+                    urg_badge = f"<span class='badge'>🗓️ Due: {due_val}</span>"
+                    card_opacity = ""
+                else:
+                    border_col = "#606849"
+                    urg_badge = "<span class='badge'>Open</span>"
+                    card_opacity = ""
+
+                strike = "text-decoration:line-through;color:#9BA482;" if is_done else "color:#F2EFE9;"
+                safe_c = html.escape(it["content"] or "")
+                btn_lbl = "↺ Reopen" if is_done else "✓ Complete"
+                proj_pill = (
+                    f"<a href='/?tab=retrieval&project_q={html.escape(it['eng_code'])}&token={tok}' class='pill active'>"
+                    f"🏗️ {html.escape(it['eng_code'])} — {html.escape(it['client_name'] or '')}</a>"
+                ) if it["eng_code"] else "<span class='pill'>General</span>"
+
+                task_cards_list.append(f"""
+                <div class="task-card" style="border-left:5px solid {border_col};{card_opacity}">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:.5rem;margin-bottom:.45rem;flex-wrap:wrap;">
+                    <div style="display:flex;gap:.35rem;align-items:center;flex-wrap:wrap;">
+                      <button type="button" class="btn-sm" onclick="ajaxToggleItem({it['id']}, this)">{btn_lbl}</button>
+                      <b>#{it['id']}</b>
+                      <span class="badge">{it['tag']}</span>
+                      {urg_badge}
+                    </div>
+                    <div style="display:flex;gap:.35rem;align-items:center;">
+                      <a href="/?tab=retrieval&stakeholder_q={urllib.parse.quote(it['stk_name'])}&token={tok}" class="pill">👤 @{html.escape(it['stk_name'])} [{it['target_layer'] or 'Management'}]</a>
+                      {proj_pill}
+                    </div>
+                  </div>
+                  <div id="item-text-{it['id']}" style="font-size:.93rem;line-height:1.45;margin-bottom:.45rem;{strike}">{safe_c}</div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid #414A37;padding-top:.35rem;">
+                    <details>
+                      <summary style="cursor:pointer;color:#D4B483;font-size:.76rem;font-weight:600;">✏️ Edit Task / Reassign</summary>
+                      <form method="POST" action="/api/item-edit" style="display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.35rem;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="item_id" value="{it['id']}">
+                        <input type="hidden" name="stakeholder_q" value="{html.escape(stakeholder_q)}">
+                        <input type="hidden" name="project_q" value="{html.escape(project_q)}">
+                        <input type="hidden" name="layer_q" value="{html.escape(layer_q)}">
+                        <input type="text" name="content" value="{safe_c}" style="min-width:220px;flex:1;" required>
+                        <input type="text" name="stakeholder_name" list="stk-datalist" value="{html.escape(it['stk_name'])}" style="width:120px;">
+                        <input type="date" name="due_date" value="{due_val}">
+                        <button type="submit" class="btn-sm">Save</button>
+                      </form>
+                    </details>
+                    <form method="POST" action="/api/item-delete" style="margin:0;">
+                      <input type="hidden" name="token" value="{tok}">
+                      <input type="hidden" name="item_id" value="{it['id']}">
+                      <input type="hidden" name="stakeholder_q" value="{html.escape(stakeholder_q)}">
+                      <input type="hidden" name="project_q" value="{html.escape(project_q)}">
+                      <input type="hidden" name="layer_q" value="{html.escape(layer_q)}">
+                      <button type="submit" class="btn-sm" style="background:#583111;padding:.2rem .5rem;font-size:.72rem;">✕ Delete</button>
+                    </form>
+                  </div>
+                </div>""")
+
+            cards_grid_html = "".join(task_cards_list) or "<div class='card'><p style='margin:0;color:#C2C5B2;'>No matching tasks found for this filter.</p></div>"
+
+            body_html = f"""
+            <datalist id="stk-datalist">{stk_datalist_opts}</datalist>
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.65rem;">
+                <h3 style="margin:0;color:#D4B483;">🔍 Searchable Stakeholder & Project Dossier</h3>
+                <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+                  <a href="/?tab=retrieval&show_reminders=1&token={tok}" class="btn-agenda">📲 All Morning WhatsApp Cards</a>
+                  <a href="/?tab=retrieval&token={tok}" class="btn-secondary" style="text-decoration:none;">↺ Reset Filter</a>
+                </div>
+              </div>
+              <form method="GET" action="/" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:.55rem;">
+                <input type="hidden" name="tab" value="retrieval"><input type="hidden" name="token" value="{tok}">
+                <input type="text" name="stakeholder_q" list="stk-datalist" value="{html.escape(stakeholder_q)}"
+                  placeholder="👤 Type Stakeholder Name..." onchange="this.form.submit()">
+                <select name="project_q" onchange="this.form.submit()">{proj_opts}</select>
+                <select name="layer_q" onchange="this.form.submit()">{lyr_opts}</select>
+                <input type="text" name="free_q" value="{html.escape(free_q)}" placeholder="🔎 Keyword Search...">
+                <button type="submit" class="btn-exec">🔍 Apply Filter</button>
+              </form>
+              <div style="margin-top:.6rem;display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;">
+                <small style="color:#9BA482;font-weight:600;">Active Queue:</small>
+                {quick_chips_html}
+              </div>
+            </div>
+            {reminders_block_html}
+            <div class="card" style="border-color:#936338;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.6rem;">
+                <div>
+                  <h4 style="margin:0;color:#D4B483;">🎯 {html.escape(filter_label)}</h4>
+                  <small style="color:#C2C5B2;">Showing <b>{len(pending_items)} Pending</b> ({overdue_cnt} Overdue, {due_today_cnt} Due Today) & <b>{done_cnt} Completed</b> ({pct_done}% Completion Rate)</small>
+                </div>
+                <div style="display:flex;gap:.4rem;align-items:center;">
+                  <textarea id="filtered-wa-box" style="display:none;">{html.escape(wa_filter_text)}</textarea>
+                  <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('filtered-wa-box').value);this.innerText='✅ Copied Filtered List!';">📋 Copy Filtered WhatsApp List</button>
+                </div>
+              </div>
+              <div style="width:100%;height:7px;background:#232A1E;border-radius:99px;margin-top:.55rem;overflow:hidden;">
+                <div style="width:{pct_done}%;height:100%;background:#936338;"></div>
+              </div>
+              {proj_context_strip}
+            </div>
+            <div class="task-grid">{cards_grid_html}</div>"""
+
+        # =====================================================================
+        # TAB 3: SALES PIPELINE (WITH DELETE & DEDUPLICATE)
+        # =====================================================================
+        elif tab == "sales":
+            leads = conn.execute("SELECT * FROM engagements WHERE domain = 'SALES_PIPELINE' ORDER BY code ASC").fetchall()
+            stg_opts = "".join([f"<option value='{s}'>{s}</option>" for s in SALES_STAGES])
+            rows_list = []
+            for ld in leads:
+                code_esc = html.escape(ld["code"])
+                cli_esc = html.escape(ld["client_name"])
+                title_esc = html.escape(ld["title"])
+                row_stg_opts = "".join([f"<option value='{s}' {'selected' if ld['sales_stage']==s else ''}>{s}</option>" for s in SALES_STAGES])
+                mob_btn = (
+                    f'<form method="POST" action="/api/pipeline-mobilize" style="margin:0;">'
+                    f'<input type="hidden" name="token" value="{tok}">'
+                    f'<input type="hidden" name="code" value="{code_esc}">'
+                    f'<button type="submit" class="btn-sm" style="background:#606849;" title="Promote to Active Projects (Tab 4)">🚀 Mobilize</button></form>'
+                )
+                del_btn = (
+                    f'<form method="POST" action="/api/opportunity-delete" style="margin:0;" onsubmit="return confirm(\'Delete opportunity {code_esc}?\');">'
+                    f'<input type="hidden" name="token" value="{tok}">'
+                    f'<input type="hidden" name="code" value="{code_esc}">'
+                    f'<input type="hidden" name="return_tab" value="sales">'
+                    f'<button type="submit" class="btn-sm" style="background:#583111;" title="Delete mistaken entry">🗑️</button></form>'
+                )
+
+                rows_list.append(f"""<tr>
+                  <td><b>{code_esc}</b></td>
+                  <td><b>{cli_esc}</b><br><small>{title_esc}</small></td>
+                  <td colspan="2">
+                    <form method="POST" action="/api/pipeline-stage-update" style="display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;margin:0;">
+                      <input type="hidden" name="token" value="{tok}">
+                      <input type="hidden" name="code" value="{code_esc}">
+                      <select name="sales_stage">{row_stg_opts}</select>
+                      <input type="number" step="any" name="quoted_price" value="{ld['quoted_price'] or 0}" style="width:110px;">
+                      <button type="submit" class="btn-sm">💾 Save Stage / Value</button>
+                    </form>
+                  </td>
+                  <td style="display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;">
+                    <a href="/?tab=retrieval&project_q={code_esc}&token={tok}" class="pill active">🔍 Dossier</a>
+                    {mob_btn}
+                    {del_btn}
+                  </td>
+                </tr>""")
+            rows_html = "".join(rows_list)
+
+            body_html = f"""
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem;">
+                <h3 style="margin:0;color:#D4B483;">➕ Add Opportunity to Sales Pipeline (Double-Entry Guard Active)</h3>
+                <form method="POST" action="/api/opportunity-deduplicate" style="margin:0;">
+                  <input type="hidden" name="token" value="{tok}"><input type="hidden" name="return_tab" value="sales">
+                  <button type="submit" class="btn-secondary">🔄 Merge & Remove Duplicate Entries</button>
+                </form>
+              </div>
+              <form method="POST" action="/api/pipeline-upsert" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:.5rem;">
+                <input type="hidden" name="token" value="{tok}"><input type="text" name="code" value="AUTO">
+                <input type="text" name="client_name" placeholder="Client Name" required>
+                <input type="text" name="title" placeholder="Project Title" required>
+                <select name="sales_stage">{stg_opts}</select>
+                <input type="number" step="any" name="quoted_price" placeholder="Value (AED)">
+                <button type="submit" class="btn-exec">Save Opportunity</button>
+              </form>
+            </div>
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem;">
+                <h4 style="margin:0;color:#D4B483;">📊 Active Sales Pipeline ({len(leads)} Opportunities)</h4>
+                <small style="color:#C2C5B2;">💡 Deals stay in Pipeline until 'Converted to Project' or clicking 🚀 Mobilize.</small>
+              </div>
+              <table class="resp-table"><thead><tr><th>Code</th><th>Client & Project</th><th>Pipeline Stage</th><th>Quoted Value (AED)</th><th>Actions</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">No opportunities in pipeline.</td></tr>'}</tbody></table>
+            </div>"""
+
+        # =====================================================================
+        # TAB 4: ACTIVE PROJECTS (WITH RETURN TO PIPELINE & DELETE)
+        # =====================================================================
+        elif tab == "projects":
+            projs = conn.execute("SELECT * FROM engagements WHERE domain = 'ACTIVE_PROJECT' ORDER BY updated_at DESC").fetchall()
+            rows_html = ""
+            for p in projs:
+                code_esc = html.escape(p["code"])
+                ph_opts = "".join([f"<option value='{ph}' {'selected' if p['project_phase']==ph else ''}>{ph}</option>" for ph in PROJECT_PHASES])
+                td_opts = "".join([f"<option value='{st}' {'selected' if p['tech_drawing_status']==st else ''}>{st}</option>" for st in PARALLEL_STATUSES])
+                sm_opts = "".join([f"<option value='{st}' {'selected' if p['sample_status']==st else ''}>{st}</option>" for st in PARALLEL_STATUSES])
+                adv_chk = "checked" if p["advance_collected"] else ""
+                prog_chk = "checked" if p["progress_payment_collected"] else ""
+                fin_chk = "checked" if p["final_payment_collected"] else ""
+                rows_html += f"""
+                <tr>
+                  <td>
+                    <b>{code_esc}</b><br><small>{html.escape(p['client_name'])} — {html.escape(p['title'])}</small>
+                    <div style="display:flex;gap:.3rem;margin-top:.35rem;flex-wrap:wrap;">
+                      <a href="/?tab=retrieval&project_q={code_esc}&token={tok}" class="pill active">🔍 Dossier</a>
+                      <form method="POST" action="/api/project-return-to-pipeline" style="margin:0;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="code" value="{code_esc}">
+                        <input type="hidden" name="return_stage" value="Quotation & Negotiation">
+                        <button type="submit" class="btn-sm" style="background:#794A24;font-size:.72rem;padding:.22rem .5rem;">↩️ Return to Pipeline</button>
+                      </form>
+                      <form method="POST" action="/api/opportunity-delete" style="margin:0;" onsubmit="return confirm('Delete {code_esc}?');">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="code" value="{code_esc}">
+                        <input type="hidden" name="return_tab" value="projects">
+                        <button type="submit" class="btn-sm" style="background:#583111;font-size:.72rem;padding:.22rem .5rem;">🗑️</button>
+                      </form>
+                    </div>
+                  </td>
+                  <td colspan="6">
+                    <form method="POST" action="/api/project-update" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:.4rem;align-items:center;margin:0;">
+                      <input type="hidden" name="token" value="{tok}">
+                      <input type="hidden" name="code" value="{code_esc}">
+                      <select name="project_phase">{ph_opts}</select>
+                      <select name="tech_drawing_status">{td_opts}</select>
+                      <select name="sample_status">{sm_opts}</select>
+                      <input type="number" step="any" name="quoted_price" value="{p['quoted_price'] or 0}">
+                      <div style="font-size:.78rem;">
+                        <label><input type="checkbox" name="adv" value="1" {adv_chk}> Adv</label>
+                        <label><input type="checkbox" name="prog" value="1" {prog_chk}> Prog</label>
+                        <label><input type="checkbox" name="fin" value="1" {fin_chk}> Fin</label>
+                      </div>
+                      <button type="submit" class="btn-sm">💾 Save Project</button>
+                    </form>
+                  </td>
+                </tr>"""
+            body_html = f"<div class='card'><h3>🏗️ Active Projects ({len(projs)} Mobilized)</h3><table class='resp-table'><thead><tr><th>Project & Pipeline Return</th><th>Macro Phase / Tech Drawing / Samples / Value (AED) / Payments / Save</th></tr></thead><tbody>{rows_html or '<tr><td colspan=\"2\">No active projects yet. Click 🚀 Mobilize on any deal in Tab 3.</td></tr>'}</tbody></table></div>"
+
+        # =====================================================================
+        # TAB 5: PERSONAL TASKS (ISOLATED FROM GPAC)
+        # =====================================================================
+        elif tab == "personal":
+            p_items = conn.execute("SELECT * FROM items WHERE is_personal = 1 ORDER BY id DESC").fetchall()
+            p_list = []
+            for pit in p_items:
+                p_done = pit["status"] == "Completed"
+                p_btn = "↺" if p_done else "✓"
+                p_style = "text-decoration:line-through;color:#9BA482;" if p_done else ""
+                p_list.append(f"""<tr>
+                  <td><button type="button" class="btn-sm" onclick="ajaxToggleItem({pit['id']}, this)">{p_btn}</button></td>
+                  <td>#{pit['id']}</td>
+                  <td id="item-text-{pit['id']}" style="{p_style}">{html.escape(pit['content'])}</td>
+                  <td>{pit['due_date'] or '—'}</td>
+                  <td><form method="POST" action="/api/item-delete" style="margin:0;"><input type="hidden" name="token" value="{tok}"><input type="hidden" name="item_id" value="{pit['id']}"><input type="hidden" name="tab" value="personal"><button type="submit" class="btn-sm" style="background:#583111;">✕</button></form></td>
+                </tr>""")
+            rows_html = "".join(p_list)
+            body_html = f"""
+            <div class="card"><h3>🔒 Personal Tasks (Strictly Isolated from GPAC & Business Exports)</h3>
+              <form method="POST" action="/api/personal-add" style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem;">
+                <input type="hidden" name="token" value="{tok}"><input type="text" name="content" placeholder="Personal task..." required style="flex:1;"><input type="date" name="due_date"><button type="submit" class="btn-exec">+ Add</button>
+              </form>
+              <table class="resp-table"><thead><tr><th>Done</th><th>ID</th><th>Task</th><th>Due</th><th>Del</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5">None</td></tr>'}</tbody></table>
+            </div>"""
+
+        # =====================================================================
+        # TAB 6: CALENDAR & TEXT-ONLY MOM REPOSITORY
+        # =====================================================================
+        elif tab == "calendar":
+            appts = conn.execute("SELECT a.*, e.code AS eng_code FROM appointments a LEFT JOIN engagements e ON a.engagement_id = e.id ORDER BY a.appt_date ASC").fetchall()
+            mom_modal = ""
+            if view_mom_id:
+                mom_txt_esc = html.escape(format_shareable_mom(view_mom_id))
+                mom_modal = f"""<div class="card" style="border:2px solid #936338;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem;">
+                    <h3 style="margin:0;color:#D4B483;">📑 Shareable MOM (CAL-#{view_mom_id})</h3>
+                    <div>
+                      <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('mom-box').innerText);this.innerText='✅ Copied!';">📋 Copy MOM</button>
+                      <a href="/api/export-mom?appt_id={view_mom_id}&token={tok}" class="pill active">⬇ .TXT</a>
+                      <a href="/api/export-ics?appt_id={view_mom_id}&token={tok}" class="pill">📅 .ICS</a>
+                    </div>
+                  </div>
+                  <pre id="mom-box" class="codeblock">{mom_txt_esc}</pre>
+                </div>"""
+
+            cal_rows = ""
+            for ap in appts:
+                aid = ap["id"]
+                safe_mom = html.escape(ap["mom_summary"] or "")
+                mom_snip = f"<div style='margin-top:.3rem;padding:.45rem;background:#232A1E;border-radius:6px;font-size:.79rem;white-space:pre-wrap;'>{safe_mom[:280]}</div>" if safe_mom else ""
+
+                cal_rows += f"""
+                <tr>
+                  <td><b>CAL-#{aid}</b><br><span class="badge">{ap['status']}</span></td>
+                  <td><b>{ap['appt_date']}</b><br><small>{html.escape(ap['appt_time'] or '10:00')} ({ap['appt_type']})</small></td>
+                  <td>
+                    <b>{html.escape(ap['client_name'])}</b> — {html.escape(ap['title'])}
+                    {mom_snip}
+                  </td>
+                  <td>
+                    <details style="margin-bottom:.35rem;">
+                      <summary style="cursor:pointer;color:#D4B483;font-size:.8rem;font-weight:700;">📝 Paste External Text MOM & Conclude</summary>
+                      <form method="POST" action="/api/calendar-conclude" style="margin-top:.4rem;background:#232A1E;padding:.55rem;border-radius:6px;border:1px solid #606849;">
+                        <input type="hidden" name="token" value="{tok}">
+                        <input type="hidden" name="appt_id" value="{aid}">
+                        <textarea name="mom_input" rows="4" style="width:100%;background:#1C2218;color:#F2EFE9;border:1px solid #606849;border-radius:6px;margin-bottom:.35rem;padding:.4rem;" placeholder="Paste text MOM generated from Gemini or notes here...&#10;Lines starting with 'ACTION: Ashwin to...' auto-allocate tasks.">{safe_mom}</textarea>
+                        <label style="font-size:.75rem;display:block;margin-bottom:.35rem;"><input type="checkbox" name="auto_tasks" value="1" checked> 📋 Auto-allocate 9-layer tasks from MOM action lines</label>
+                        <button type="submit" class="btn-sm">💾 Save Text MOM & Mark Done</button>
+                      </form>
+                    </details>
+                    <details style="margin-bottom:.35rem;">
+                      <summary style="cursor:pointer;color:#C2C5B2;font-size:.78rem;">⏳ Postpone</summary>
+                      <form method="POST" action="/api/calendar-postpone" style="display:flex;gap:.3rem;flex-wrap:wrap;margin-top:.3rem;">
+                        <input type="hidden" name="token" value="{tok}"><input type="hidden" name="appt_id" value="{aid}">
+                        <input type="date" name="new_date" value="{ap['appt_date']}" required>
+                        <input type="text" name="new_time" value="{html.escape(ap['appt_time'] or '10:00')}" style="width:70px;">
+                        <button type="submit" class="btn-sm">Update Date</button>
+                      </form>
+                    </details>
+                    <a href="/?tab=calendar&view_mom_id={aid}&token={tok}" class="pill active">📤 View MOM</a>
+                    <a href="/api/export-ics?appt_id={aid}&token={tok}" class="pill">📅 .ICS</a>
+                  </td>
+                </tr>"""
+
+            body_html = f"""
+            {mom_modal}
+            <div class="card"><h3>📅 Executive Calendar & Text MOM Repository</h3>
+              <form method="POST" action="/api/calendar-book" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.5rem;">
+                <input type="hidden" name="token" value="{tok}">
+                <select name="appt_type"><option value="Client Meeting">🤝 Client Meeting</option><option value="Site Visit">🏗️ Site Visit</option></select>
+                <input type="date" name="appt_date" value="{today_str}" required>
+                <input type="text" name="appt_time" value="10:00">
+                <input type="text" name="client_name" placeholder="Client Name">
+                <select name="engagement_code">{opp_options}</select>
+                <input type="text" name="title" placeholder="Meeting Purpose" required>
+                <button type="submit" class="btn-exec">+ Book</button>
+              </form>
+            </div>
+            <div class="card"><table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Visit & Text MOM</th><th>MOM Entry & Actions</th></tr></thead><tbody>{cal_rows or '<tr><td colspan="4">No appointments booked yet.</td></tr>'}</tbody></table></div>"""
+
+        # =====================================================================
+        # TAB 7: GPAC WEEKLY DASHBOARD & EXPORT CENTER
+        # =====================================================================
+        elif tab == "gpac":
+            stats = get_gpac_weekly_stats(week_start or None)
+            eff_date = gpac_date or "ALL"
+            bundle = generate_eod_bundle(eff_date)
+
+            act_pills = "".join([
+                f"<div style='background:#232A1E;border:1px solid #606849;border-radius:6px;padding:.45rem .7rem;display:flex;justify-content:space-between;align-items:center;'>"
+                f"<span>{html.escape(atype)}</span><strong style='color:#D4B483;font-size:1rem;'>{ stats['act_by_type'].get(atype, 0) }</strong></div>"
+                for atype in GPAC_ACTIVITY_TYPES
+                if stats["act_by_type"].get(atype, 0) > 0
+            ]) or "<p style='margin:0;color:#9BA482;font-size:.82rem;'>No field activities logged for this week range yet.</p>"
+
+            pipe_stage_rows = "".join([
+                f"<tr><td><b>{html.escape(ps['stage'])}</b></td><td>{ps['cnt']}</td><td>AED {float(ps['val_aed']):,.0f}</td><td>AED {float(ps['w_aed']):,.0f}</td></tr>"
+                for ps in stats["pipe_stages"]
+            ]) or "<tr><td colspan='4'>No pipeline records.</td></tr>"
+
+            rec_act_rows = "".join([
+                f"<tr><td><b>{a['activity_id']}</b></td><td>{a['log_date']}</td><td><b>{html.escape(a['client'])}</b></td><td><span class='badge'>{html.escape(a['activity_type'])}</span></td><td>{html.escape(a['purpose_result'])}</td></tr>"
+                for a in stats["recent_acts"]
+            ]) or "<tr><td colspan='5'>None</td></tr>"
+
+            rec_col_rows = "".join([
+                f"<tr><td><b>{c['collection_id']}</b></td><td>{c['followup_date']}</td><td><b>{html.escape(c['client'])}</b></td><td>AED {float(c['amount_due_aed'] or 0):,.0f}</td><td>AED {float(c['amount_received_aed'] or 0):,.0f}</td><td><span class='badge'>{c['status']}</span></td></tr>"
+                for c in stats["recent_cols"]
+            ]) or "<tr><td colspan='6'>None</td></tr>"
+
+            body_html = f"""
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem;">
+                <div>
+                  <h3 style="margin:0;color:#D4B483;">📈 GPAC Weekly Performance Dashboard ({stats['week_start']} to {stats['week_end']})</h3>
+                  <small style="color:#C2C5B2;">100% Isolated from Internal Tasks — Tracks Field Activities, Collections, Sales Actuals, Marketing & Pipeline</small>
+                </div>
+                <div style="display:flex;gap:.35rem;flex-wrap:wrap;">
+                  <a href="/?tab=gpac&week_start={stats['prev_week_start']}&token={tok}" class="pill">◀ Prev Week</a>
+                  <a href="/?tab=gpac&token={tok}" class="pill active">This Week</a>
+                  <a href="/?tab=gpac&week_start={stats['next_week_start']}&token={tok}" class="pill">Next Week ▶</a>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:.7rem;margin-bottom:.85rem;">
+                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
+                  <small style="color:#9BA482;">🗂️ ACTIVITIES (THIS WEEK)</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['act_week_total']} <span style="font-size:.8rem;color:#C2C5B2;font-weight:400;">({stats['act_all_total']} Total)</span></div>
+                  <small style="color:#D4B483;">Quality Score: 100%</small>
+                </div>
+                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
+                  <small style="color:#9BA482;">💰 COLLECTIONS (THIS WEEK)</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['col_week_cnt']} Follow-ups</div>
+                  <small style="color:#D4B483;">Rcvd: AED {stats['col_week_rcvd']:,.0f} / Due: AED {stats['col_week_due']:,.0f}</small>
+                </div>
+                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
+                  <small style="color:#9BA482;">🏆 SALES ACTUALS (THIS WEEK)</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['ord_week_cnt']} Orders</div>
+                  <small style="color:#D4B483;">Booked: AED {stats['ord_week_val']:,.0f}</small>
+                </div>
+                <div style="background:#232A1E;border:1px solid #936338;border-radius:8px;padding:.8rem;">
+                  <small style="color:#9BA482;">📣 MARKETING & NEW OPPS</small>
+                  <div style="font-size:1.55rem;font-weight:800;color:#F2EFE9;margin:.2rem 0;">{stats['mkt_week_total']} Posts | {stats['pipe_week_new']} Opps</div>
+                  <small style="color:#D4B483;">Active B2B Reach</small>
+                </div>
+              </div>
+              <h4 style="margin:0 0 .45rem 0;color:#C2C5B2;">🗂️ This Week's Activities Breakdown by Category</h4>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.45rem;">{act_pills}</div>
+            </div>
+
+            <div class="card">
+              <h4 style="margin:0 0 .55rem 0;color:#D4B483;">➕ Quick Manual GPAC Entry (Activities / Collection / Sales Actuals / Marketing)</h4>
+              <form method="POST" action="/api/gpac-manual-log" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.5rem;">
+                <input type="hidden" name="token" value="{tok}">
+                <input type="hidden" name="return_tab" value="gpac">
+                <select name="target_tab">
+                  <option value="Activities">🗂️ GPAC Activities</option>
+                  <option value="Collection">💰 GPAC Collection</option>
+                  <option value="Sales Actuals">🏆 GPAC Sales Actuals</option>
+                  <option value="Marketing">📣 GPAC Marketing</option>
+                </select>
+                <input type="text" name="client_name" placeholder="Client Name" required>
+                <select name="opportunity_id">{opp_options}</select>
+                <input type="text" name="activity_or_type" placeholder="Sub-Type (Call / Site Visit)">
+                <input type="number" step="any" name="amount_aed" placeholder="Amount / Due (AED)">
+                <input type="number" step="any" name="amount_received_aed" placeholder="Collected (AED)">
+                <input type="text" name="summary_or_result" placeholder="Purpose / Result Summary" required>
+                <button type="submit" class="btn-exec">+ Log to GPAC</button>
+              </form>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:1rem;">
+              <div class="card">
+                <h4 style="margin:0 0 .5rem 0;color:#D4B483;">📊 GPAC Pipeline Value by Stage</h4>
+                <table class="resp-table"><thead><tr><th>GPAC Stage</th><th>Count</th><th>Gross AED</th><th>Weighted AED</th></tr></thead><tbody>{pipe_stage_rows}</tbody></table>
+              </div>
+              <div class="card">
+                <h4 style="margin:0 0 .5rem 0;color:#D4B483;">💰 Latest GPAC Collection Logs</h4>
+                <table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Client</th><th>Due</th><th>Rcvd</th><th>Status</th></tr></thead><tbody>{rec_col_rows}</tbody></table>
+              </div>
+            </div>
+
+            <div class="card">
+              <h4 style="margin:0 0 .5rem 0;color:#D4B483;">🗂️ Latest GPAC Field Activities</h4>
+              <table class="resp-table"><thead><tr><th>ID</th><th>Date</th><th>Client</th><th>Category</th><th>Result</th></tr></thead><tbody>{rec_act_rows}</tbody></table>
+            </div>
+
+            <div class="card" style="border-color:#936338;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem;">
+                <h3 style="margin:0;color:#D4B483;">📦 GPAC 5-Tab Export Payload ({eff_date}) — Zero Task Leakage</h3>
+                <div style="display:flex;gap:.35rem;flex-wrap:wrap;">
+                  <button type="button" class="btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('gpac-json-code').innerText);this.innerText='✅ Copied!';">📋 Copy JSON</button>
+                  <a href="/?tab=gpac&gpac_date={today_str}&token={tok}" class="pill {'active' if eff_date==today_str else ''}">Today</a>
+                  <a href="/?tab=gpac&gpac_date=ALL&token={tok}" class="pill {'active' if eff_date=='ALL' else ''}">All Rows</a>
+                  <a href="/api/export-gpac-csv?table=pipeline&token={tok}" class="pill">⬇ Pipeline CSV</a>
+                  <a href="/api/export-gpac-csv?table=activities&token={tok}" class="pill">⬇ Activities CSV</a>
+                  <a href="/api/export-gpac-csv?table=collection&token={tok}" class="pill">⬇ Collection CSV</a>
+                  <a href="/api/export-gpac-csv?table=actuals&token={tok}" class="pill">⬇ Actuals CSV</a>
+                  <a href="/api/export-gpac-csv?table=marketing&token={tok}" class="pill">⬇ Marketing CSV</a>
+                </div>
+              </div>
+              <pre id="gpac-json-code" class="codeblock">{html.escape(bundle['json_str'])}</pre>
+            </div>"""
+
+    banner_box = f"<div class='banner'>{html.escape(eff_banner)}</div>" if eff_banner else ""
+
+    return HTMLResponse(f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>800Retail Multi-Agent Console v3.4</title>
+<style>
+:root {{
+  --bg-deep: #2F3829;
+  --bg-darker: #232A1E;
+  --bg-card: #414A37;
+  --border-moss: #606849;
+  --sage-muted: #9BA482;
+  --sage-light: #C2C5B2;
+  --text-cream: #F2EFE9;
+  --wood-dark: #583111;
+  --wood-primary: #794A24;
+  --wood-hover: #936338;
+  --ochre-warm: #A88B67;
+  --ochre-bright: #D4B483;
+}}
+body {{ background:var(--bg-deep); color:var(--text-cream); font-family:system-ui,-apple-system,sans-serif; margin:0; padding:1rem 1rem 4.8rem 1rem; }}
+.container {{ max-width:1300px; margin:0 auto; }}
+header {{ display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-moss); padding-bottom:.75rem; margin-bottom:.85rem; flex-wrap:wrap; gap:.6rem; }}
+.nav-tabs {{ display:flex; gap:.4rem; flex-wrap:wrap; }}
+.tab-link {{ padding:.5rem .85rem; border-radius:8px; background:var(--bg-card); color:var(--sage-light); text-decoration:none; font-size:.83rem; font-weight:600; border:1px solid var(--border-moss); transition:all .15s ease; }}
+.tab-link:hover {{ border-color:var(--ochre-warm); color:#fff; }}
+.tab-link.active {{ background:var(--wood-primary); color:var(--text-cream); border-color:var(--ochre-bright); box-shadow:0 2px 8px rgba(0,0,0,0.3); }}
+.card {{ background:var(--bg-card); border:1px solid var(--border-moss); padding:1.05rem; border-radius:10px; margin-bottom:1rem; box-shadow:0 4px 12px rgba(0,0,0,0.2); }}
+.dictation-box {{ width:100%; min-height:105px; box-sizing:border-box; padding:.8rem; border-radius:8px; border:2px solid var(--ochre-warm); background:var(--bg-darker); color:var(--text-cream); font-size:15px; margin-bottom:.6rem; }}
+.dictation-box:focus {{ outline:none; border-color:var(--ochre-bright); }}
+input, select {{ background:var(--bg-darker); color:var(--text-cream); border:1px solid var(--border-moss); padding:.5rem .65rem; border-radius:6px; font-size:.84rem; }}
+input::placeholder, textarea::placeholder {{ color:var(--sage-muted); }}
+.btn-exec {{ padding:.6rem 1.2rem; border-radius:6px; border:1px solid var(--ochre-warm); background:var(--wood-primary); color:var(--text-cream); font-weight:700; cursor:pointer; }}
+.btn-exec:hover {{ background:var(--wood-hover); }}
+.btn-gpac {{ padding:.55rem .9rem; border-radius:6px; border:1px solid var(--ochre-warm); background:var(--wood-dark); color:var(--ochre-bright); font-weight:700; font-size:.82rem; text-decoration:none; }}
+.btn-agenda {{ padding:.55rem .9rem; border-radius:6px; border:1px solid var(--sage-muted); background:var(--border-moss); color:var(--text-cream); font-weight:700; font-size:.82rem; text-decoration:none; }}
+.btn-secondary {{ padding:.5rem .85rem; border-radius:6px; border:1px solid var(--border-moss); background:var(--bg-darker); color:var(--sage-light); font-size:.82rem; cursor:pointer; }}
+.btn-sm {{ background:var(--wood-primary); color:var(--text-cream); border:1px solid var(--ochre-warm); padding:.32rem .65rem; border-radius:5px; cursor:pointer; font-size:.78rem; font-weight:600; }}
+.btn-sm:hover {{ background:var(--wood-hover); }}
+.banner {{ background:var(--wood-dark); border:1px solid var(--ochre-warm); border-left:5px solid var(--ochre-bright); padding:.85rem 1rem; border-radius:8px; margin-bottom:1rem; white-space:pre-wrap; font-size:.86rem; color:var(--text-cream); }}
+.codeblock {{ background:var(--bg-darker); color:var(--ochre-bright); border:1px solid var(--border-moss); padding:.85rem; border-radius:8px; font-family:monospace; font-size:.8rem; overflow-x:auto; max-height:350px; white-space:pre-wrap; margin:0; }}
+.pill {{ padding:.28rem .62rem; border-radius:6px; background:var(--bg-darker); color:var(--sage-light); text-decoration:none; font-size:.76rem; border:1px solid var(--border-moss); display:inline-block; }}
+.pill.active {{ background:var(--ochre-warm); color:var(--bg-darker); font-weight:700; border-color:var(--ochre-bright); }}
+.task-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(390px,1fr)); gap:.8rem; margin-bottom:1rem; }}
+.task-card {{ background:var(--bg-darker); border:1px solid var(--border-moss); border-radius:9px; padding:.85rem 1rem; box-shadow:0 3px 8px rgba(0,0,0,0.22); }}
+table {{ width:100%; border-collapse:collapse; font-size:.84rem; }}
+th, td {{ padding:.55rem .65rem; text-align:left; border-bottom:1px solid var(--border-moss); vertical-align:top; }}
+th {{ color:var(--ochre-bright); background:var(--bg-darker); font-weight:700; }}
+.badge {{ padding:.16rem .45rem; border-radius:4px; font-size:.72rem; background:var(--border-moss); color:var(--text-cream); display:inline-block; }}
+@media (max-width: 768px) {{
+  .task-grid {{ grid-template-columns:1fr; }}
+  .nav-tabs {{ position:fixed; bottom:0; left:0; right:0; background:var(--bg-darker); border-top:1px solid var(--border-moss); padding:.35rem; z-index:999; justify-content:space-around; }}
+  .tab-link {{ padding:.38rem .4rem; font-size:.7rem; flex:1; text-align:center; }}
+}}
+</style>
+<script>
+async function ajaxToggleItem(itemId, btnEl) {{
+  const res = await fetch('/api/ajax/item-toggle', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json', 'Authorization': 'Bearer {tok}'}},
+    body: JSON.stringify({{item_id: itemId}})
+  }});
+  const data = await res.json();
+  if (data.ok) {{
+    const txtCell = document.getElementById('item-text-' + itemId);
+    btnEl.innerText = data.new_status === 'Completed' ? '↺ Reopen' : '✓ Complete';
+    if (txtCell) txtCell.style.textDecoration = data.new_status === 'Completed' ? 'line-through' : 'none';
+  }}
+}}
+</script></head><body>
+<div class="container">
+  <header>
+    <div>
+      <strong style="font-size:1.15rem;color:var(--ochre-bright);">800Retail Multi-Agent Executive Console v3.4</strong>
+      <span style="font-size:.76rem;color:var(--sage-light);margin-left:.5rem;">({counts['stks']} Roster | {counts['tasks']} Open Tasks | {counts['gpac_week']} GPAC This Week)</span>
+    </div>
+    <nav class="nav-tabs">
+      <a href="/?tab=entry&token={tok}" class="tab-link {'active' if tab=='entry' else ''}">1. 🧭 Agents</a>
+      <a href="/?tab=retrieval&token={tok}" class="tab-link {'active' if tab=='retrieval' else ''}">2. 🔍 Agenda ({counts['tasks']})</a>
+      <a href="/?tab=sales&token={tok}" class="tab-link {'active' if tab=='sales' else ''}">3. 📊 Pipeline ({counts['opps']})</a>
+      <a href="/?tab=projects&token={tok}" class="tab-link {'active' if tab=='projects' else ''}">4. 🏗️ Projects ({counts['active_projs']})</a>
+      <a href="/?tab=personal&token={tok}" class="tab-link {'active' if tab=='personal' else ''}">5. 🔒 Personal ({counts['personal']})</a>
+      <a href="/?tab=calendar&token={tok}" class="tab-link {'active' if tab=='calendar' else ''}">6. 📅 Calendar ({counts['appts']})</a>
+      <a href="/?tab=gpac&token={tok}" class="tab-link {'active' if tab=='gpac' else ''}">7. 📈 GPAC ({counts['gpac_week']})</a>
+      <a href="/logout" class="tab-link" style="background:#583111;color:#F2EFE9;border-color:#936338;" title="Terminate Session & Clear Cookie">🔒 Lock</a>
+    </nav>
+  </header>
+  {banner_box}{body_html}
+</div></body></html>""")
+
+
+def free_port_before_start(port: int):
+    my_pid = os.getpid()
+    killed_any = False
+    try:
+        out = subprocess.check_output(f"netstat -ano | findstr :{port}", shell=True, text=True)
+        for line in out.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 5 and "LISTENING" in line:
+                old_pid = int(parts[-1])
+                if old_pid != my_pid and old_pid > 0:
+                    subprocess.run(f"taskkill /PID {old_pid} /F", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    killed_any = True
+    except Exception:
+        pass
+    if killed_any:
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    free_port_before_start(APP_PORT)
+    uvicorn.run(app, host="0.0.0.0", port=APP_PORT)
+

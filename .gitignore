@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.env
+api_keys.json
+*.db
+*.db-wal
+*.db-shm
+*.bak
+mom_uploads/
